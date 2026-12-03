@@ -19,6 +19,11 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from mind_config import CONFIG_DATA
+from mind_data_pipeline.config import (
+    COMPACT_SCHEMA_VERSION, COMPACT_STORAGE_FORMAT,
+)
+
 CANONICAL_PREPARED = ROOT / "artifacts" / "mind_large_prepared"
 TOKENIZER_MANIFEST = ROOT / "tokenizer_artifact.json"
 GLOVE_REPOSITORY = "https://github.com/stanfordnlp/GloVe.git"
@@ -28,6 +33,17 @@ PARTITIONS = range(5)
 SUBMIT_MODES = ("submit", "ensemble-submit")
 DEFAULT_PREDICT_BATCH_SIZE = 128
 SPLITS = ("train", "dev", "test")
+
+
+def preprocessing_contract():
+    return {
+        "schema": COMPACT_STORAGE_FORMAT,
+        "source_commit": CONFIG_DATA["source"]["commit"],
+        "preprocessing": CONFIG_DATA["preprocessing"],
+        "shared_architecture": {
+            key: CONFIG_DATA["shared_architecture"][key] for key in ("pad_id", "unk_id")
+        },
+    }
 
 
 def sha256_file(path: Path) -> str:
@@ -173,7 +189,6 @@ class Runner:
             json.dumps(artifact, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(artifact_tmp, artifact_path)
 
-        from mind_config import CONFIG_DATA
         files = []
         for path in sorted(prepared.rglob("*")):
             if path.is_file() and path.name != "prepared_bundle_manifest.json":
@@ -182,24 +197,10 @@ class Runner:
                     "bytes": path.stat().st_size,
                     "sha256": sha256_file(path),
                 })
-        contract = {
-            "schema": "mind_compact_memmap_v1",
-            "source_commit": CONFIG_DATA["source"]["commit"],
-            "preprocessing": CONFIG_DATA["preprocessing"],
-            "shared_architecture": {
-                key: CONFIG_DATA["shared_architecture"][key]
-                for key in (
-                    "max_title_tokens", "max_abstract_tokens", "max_history",
-                    "max_history_titles", "max_history_abstracts",
-                    "max_title_entities", "max_abstract_entities",
-                    "max_history_title_entities_per_news",
-                    "max_history_abstract_entities_per_news", "pad_id", "unk_id")
-            },
-        }
         bundle = {
             "status": "MIND_15FIELD_PREPARED_BUNDLE_READY",
-            "schema_version": 1,
-            "preprocessing_contract": contract,
+            "schema_version": COMPACT_SCHEMA_VERSION,
+            "preprocessing_contract": preprocessing_contract(),
             "files": files,
         }
         payload = {row["path"]: row["sha256"] for row in files}
@@ -214,6 +215,9 @@ class Runner:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest.get("status") != "MIND_COMPACT_MEMMAP_READY":
             raise ValueError("compact stage status is incompatible")
+        if manifest.get("schema_version") != COMPACT_SCHEMA_VERSION:
+            raise ValueError("compact stage uses an old schema; run --mode prepare "
+                             "from raw MIND with a new --work-root")
         observed = {}
         for row in manifest.get("files", []):
             path = prepared / "compact" / row["path"]
@@ -252,21 +256,10 @@ class Runner:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest.get("status") != "MIND_15FIELD_PREPARED_BUNDLE_READY":
             raise ValueError("prepared bundle status is incompatible")
-        from mind_config import CONFIG_DATA
-        contract = manifest.get("preprocessing_contract", {})
-        expected_shared = {
-            key: CONFIG_DATA["shared_architecture"][key]
-            for key in (
-                "max_title_tokens", "max_abstract_tokens", "max_history",
-                "max_history_titles", "max_history_abstracts",
-                "max_title_entities", "max_abstract_entities",
-                "max_history_title_entities_per_news",
-                "max_history_abstract_entities_per_news", "pad_id", "unk_id")
-        }
-        if (contract.get("schema") != "mind_compact_memmap_v1"
-                or contract.get("source_commit") != CONFIG_DATA["source"]["commit"]
-                or contract.get("preprocessing") != CONFIG_DATA["preprocessing"]
-                or contract.get("shared_architecture") != expected_shared):
+        if manifest.get("schema_version") != COMPACT_SCHEMA_VERSION:
+            raise ValueError("prepared bundle uses an old schema; run --mode prepare "
+                             "from raw MIND with a new --work-root")
+        if manifest.get("preprocessing_contract") != preprocessing_contract():
             raise ValueError("prepared bundle preprocessing/source contract differs")
         hashes = {}
         for row in manifest.get("files", []):

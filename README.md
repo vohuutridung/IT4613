@@ -52,8 +52,12 @@ Prepared bundle được tạo tại:
 Bundle dùng compact typed arrays/memmap, không tạo SQLite candidate database.
 Impression/candidate/history được lưu bằng mảng số và offsets; news feature lưu
 một lần theo DID. Bundle còn chứa vocab, word/entity matrices, train-DID
-membership và manifest SHA-256. Mục tiêu kích thước là khoảng 3–8 GB thay vì
-hàng chục GB. Save Version rồi tạo Kaggle Dataset từ thư mục này để tái sử dụng.
+membership và manifest SHA-256. Save Version rồi tạo Kaggle Dataset từ thư mục
+này để tái sử dụng.
+
+Bundle v3 giữ toàn bộ token và entity được gắn nhãn trong title và abstract,
+cùng toàn bộ lịch sử đọc trong `behaviors.tsv`. Với bundle v1 hoặc v2, hãy chạy
+lại `--mode prepare` từ raw MIND với một `--work-root` mới rồi train từ đầu.
 
 Bundle chưa qua neural encoder, nên vẫn dùng được khi đổi attention/DIN/MLP
 nhưng giữ nguyên tokenizer, vocab, input lengths và field schema.
@@ -290,7 +294,8 @@ Training:
 
 Các flags hiệu năng và source fingerprint được khóa trong `run_config.json`.
 Khi chuyển từ implementation cũ hoặc đổi batch/replicas/precision, dùng work-root mới;
-checkpoint cũ không được resume trực tiếp. Prepared bundle hiện tại vẫn dùng lại được.
+checkpoint cũ không được resume trực tiếp. Có thể dùng lại prepared bundle v3
+khi chỉ thay đổi các cấu hình chạy.
 
 ### Benchmark FP32 / FP16 / XLA trên cùng hai GPU
 
@@ -321,12 +326,13 @@ MIND_TEST_GPUS=1 /kaggle/working/mind15/python311-tf215/bin/python \
 Nếu không đặt `MIND_TEST_GPUS`, test dùng hai logical CPU. Đặt thêm
 `MIND_TEST_XLA=1` để kiểm tra khả năng compile sparse train step.
 
-Input limits:
+Độ dài đầu vào:
 
-- Title / abstract: `30` / `50` tokens.
-- History: `200` news.
-- History title / abstract: `50` / `10`.
-- Title / abstract entities: `9` / `30`.
+- Title, abstract và lịch sử đọc dùng toàn bộ dữ liệu. Bài ứng viên và từng
+  bài trong lịch sử đóng góp toàn bộ entity của title và abstract. Batch được
+  pad theo độ dài thực tế và attention bỏ qua padding.
+- Batch có bài dài hoặc nhiều lịch sử dùng thêm RAM và VRAM. Có thể giảm
+  `--batch-size`, `--effective-batch` hoặc `--predict-batch-size` khi cần.
 
 Masking:
 

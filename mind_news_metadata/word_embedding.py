@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from mind_config import ARTIFACT_CONFIG, ENCODER_CONFIG, PREPROCESSING_CONFIG
+from .compact_data import load_news_sequences
 
 
 SEED = ARTIFACT_CONFIG.initialization_seed
@@ -123,7 +124,7 @@ def build_corpus(db_path, word_vocab_path, out_path, limit_news=None):
 
 
 def build_corpus_compact(prepared_root, word_vocab_path, out_path, limit_news=None):
-    """Build the identical metadata corpus from compact news arrays."""
+    """Build the metadata corpus from complete compact news token sequences."""
     prepared_root = Path(prepared_root)
     compact = prepared_root / "compact"
     manifest = json.loads(
@@ -132,8 +133,8 @@ def build_corpus_compact(prepared_root, word_vocab_path, out_path, limit_news=No
     news_root = compact / "news"
     present = np.load(news_root / "present.npy", mmap_mode="r")
     source_split = np.load(news_root / "source_split.npy", mmap_mode="r")
-    title = np.load(news_root / "title.npy", mmap_mode="r")
-    abstract = np.load(news_root / "abstract.npy", mmap_mode="r")
+    text = {branch: load_news_sequences(news_root, branch)
+            for branch in ("title", "abstract")}
     split_names = ("train", "dev", "test")
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -145,8 +146,9 @@ def build_corpus_compact(prepared_root, word_vocab_path, out_path, limit_news=No
         for did in np.flatnonzero(present):
             if limit_news is not None and news_count >= int(limit_news):
                 break
-            for field, values in (("title", title[did]), ("abstract", abstract[did])):
-                ids = np.asarray(values)
+            for field, (spans, values) in text.items():
+                start, stop = spans[did]
+                ids = values[start:stop]
                 ids = ids[ids != 0]
                 try:
                     tokens = [words[int(value)] for value in ids]

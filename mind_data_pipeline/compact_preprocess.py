@@ -6,13 +6,17 @@ import hashlib
 import json
 import os
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 
-from .config import CONFIG
+from .config import (
+    CONFIG, COMPACT_SCHEMA_VERSION as SCHEMA_VERSION,
+    COMPACT_STORAGE_FORMAT as STORAGE_FORMAT,
+)
 from .preprocess import (
     PAD_ID,
     UNK_ID,
@@ -30,8 +34,6 @@ from .preprocess import (
 )
 
 
-SCHEMA_VERSION = 1
-STORAGE_FORMAT = "mind_compact_memmap_v1"
 SPLIT_CODE = {"train": 0, "dev": 1, "test": 2}
 
 
@@ -113,6 +115,9 @@ def _open_npy(path, dtype, shape, fill=None):
 def _open_bin(path, dtype, count):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not count:
+        path.write_bytes(b"")
+        return np.empty(0, dtype=dtype)
     return np.memmap(path, mode="w+", dtype=np.dtype(dtype), shape=(int(count),))
 
 
@@ -123,63 +128,53 @@ def build_news(data_root, compact_dir, maps, tokenizer, did_size, limit_per_spli
         "source_split": _open_npy(news_dir / "source_split.npy", np.uint8, (did_size,), 0),
         "cat": _open_npy(news_dir / "cat.npy", np.int32, (did_size,), UNK_ID),
         "sub_cat": _open_npy(news_dir / "sub_cat.npy", np.int32, (did_size,), UNK_ID),
-        "title": _open_npy(news_dir / "title.npy", np.int32,
-                           (did_size, int(CONFIG.max_title_tokens)), PAD_ID),
-        "abstract": _open_npy(news_dir / "abstract.npy", np.int32,
-                              (did_size, int(CONFIG.max_abstract_tokens)), PAD_ID),
-        "title_entities": _open_npy(
-            news_dir / "title_entities.npy", np.int32,
-            (did_size, int(CONFIG.max_title_entities)), PAD_ID),
-        "title_entity_types": _open_npy(
-            news_dir / "title_entity_types.npy", np.int32,
-            (did_size, int(CONFIG.max_title_entities)), PAD_ID),
-        "abstract_entities": _open_npy(
-            news_dir / "abstract_entities.npy", np.int32,
-            (did_size, int(CONFIG.max_abstract_entities)), PAD_ID),
-        "abstract_entity_types": _open_npy(
-            news_dir / "abstract_entity_types.npy", np.int32,
-            (did_size, int(CONFIG.max_abstract_entities)), PAD_ID),
     }
+    spans = {
+        field: _open_npy(news_dir / (field + "_spans.npy"), np.int64, (did_size, 2), 0)
+        for field in ("title", "abstract", "title_entities", "abstract_entities")
+    }
+    positions = dict.fromkeys(spans, 0)
     seen = {}
     rows = 0
-    for split in SPLITS:
-        path = Path(data_root) / ("MINDlarge_" + split) / "news.tsv"
-        for line_no, row in tqdm(
-                iter_tsv(path, NEWS_COLUMNS, limit_per_split),
-                desc="compact news {}".format(split), unit="row", dynamic_ncols=True):
-            did, cat, sub_cat, title, abstract, _, title_raw, abstract_raw = row
-            if did in seen:
-                if tuple(row) != seen[did]:
-                    raise ValueError(
-                        "conflicting duplicate news metadata for {} at {}:{}".format(
-                            did, path, line_no))
-                continue
-            seen[did] = tuple(row)
-            did_id = int(maps["did"].get(did, UNK_ID))
-            title_ents = parse_entities(
-                title_raw, path, line_no)[:int(CONFIG.max_title_entities)]
-            abstract_ents = parse_entities(
-                abstract_raw, path, line_no)[:int(CONFIG.max_abstract_entities)]
-            arrays["present"][did_id] = True
-            arrays["source_split"][did_id] = SPLIT_CODE[split]
-            arrays["cat"][did_id] = maps["cat"].get(cat, UNK_ID)
-            arrays["sub_cat"][did_id] = maps["sub_cat"].get(sub_cat, UNK_ID)
-            arrays["title"][did_id] = encode_text(
-                tokenizer, title, int(CONFIG.max_title_tokens))
-            arrays["abstract"][did_id] = encode_text(
-                tokenizer, abstract, int(CONFIG.max_abstract_tokens))
-            for index, (entity, typ) in enumerate(title_ents):
-                arrays["title_entities"][did_id, index] = maps["entity"].get(
-                    entity, UNK_ID)
-                arrays["title_entity_types"][did_id, index] = (
-                    maps["entity_type"].get(typ, UNK_ID) if typ else PAD_ID)
-            for index, (entity, typ) in enumerate(abstract_ents):
-                arrays["abstract_entities"][did_id, index] = maps["entity"].get(
-                    entity, UNK_ID)
-                arrays["abstract_entity_types"][did_id, index] = (
-                    maps["entity_type"].get(typ, UNK_ID) if typ else PAD_ID)
-            rows += 1
-    for array in arrays.values():
+    with ExitStack() as stack:
+        streams = {
+            field: stack.enter_context((news_dir / (field + ".i32")).open("wb"))
+            for field in spans
+        }
+        for split in SPLITS:
+            path = Path(data_root) / ("MINDlarge_" + split) / "news.tsv"
+            for line_no, row in tqdm(
+                    iter_tsv(path, NEWS_COLUMNS, limit_per_split),
+                    desc="compact news {}".format(split), unit="row", dynamic_ncols=True):
+                did, cat, sub_cat, title, abstract, _, title_raw, abstract_raw = row
+                if did in seen:
+                    if tuple(row) != seen[did]:
+                        raise ValueError(
+                            "conflicting duplicate news metadata for {} at {}:{}".format(
+                                did, path, line_no))
+                    continue
+                seen[did] = tuple(row)
+                did_id = int(maps["did"].get(did, UNK_ID))
+                arrays["present"][did_id] = True
+                arrays["source_split"][did_id] = SPLIT_CODE[split]
+                arrays["cat"][did_id] = maps["cat"].get(cat, UNK_ID)
+                arrays["sub_cat"][did_id] = maps["sub_cat"].get(sub_cat, UNK_ID)
+                sequences = {"title": encode_text(tokenizer, title),
+                             "abstract": encode_text(tokenizer, abstract)}
+                for branch, raw_entities in (("title", title_raw), ("abstract", abstract_raw)):
+                    sequences[branch + "_entities"] = [
+                        (maps["entity"].get(entity, UNK_ID),
+                         maps["entity_type"].get(typ, UNK_ID) if typ else PAD_ID)
+                        for entity, typ in parse_entities(raw_entities, path, line_no)
+                    ]
+                for field, values in sequences.items():
+                    start = positions[field]
+                    stop = start + len(values)
+                    streams[field].write(np.asarray(values, dtype="<i4").tobytes())
+                    spans[field][did_id] = (start, stop)
+                    positions[field] = stop
+                rows += 1
+    for array in (*arrays.values(), *spans.values()):
         array.flush()
     return rows
 
@@ -235,9 +230,7 @@ def build_behaviors(data_root, compact_dir, maps, data_manifest, limit_per_split
                 raise ValueError(
                     "raw history DID absent from compact vocabulary at {}:{}: {}".format(
                         path, line_no, missing_history[0]))
-            history = [
-                maps["did"][value] for value in reversed(history_raw_values)
-            ][:int(CONFIG.max_history)]
+            history = [maps["did"][value] for value in reversed(history_raw_values)]
             candidates = impressions_raw.split()
             uid[impression_cursor] = maps["uid"].get(raw_uid, UNK_ID)
             impression_id[impression_cursor] = raw_impression.encode("utf-8")
@@ -263,21 +256,16 @@ def build_behaviors(data_root, compact_dir, maps, data_manifest, limit_per_split
                     if int(maps["did"][value]) >= 2)
             candidate_offsets[impression_cursor + 1] = candidate_cursor
             impression_cursor += 1
-        if impression_cursor != rows or candidate_cursor != candidate_count:
+        if (impression_cursor != rows or candidate_cursor != candidate_count
+                or history_cursor != history_capacity):
             raise ValueError(
-                "{} count mismatch: impressions {}/{}, candidates {}/{}".format(
-                    split, impression_cursor, rows, candidate_cursor, candidate_count))
-        uid.flush()
-        impression_id.flush()
-        history_offsets.flush()
-        candidate_offsets.flush()
-        history_values.flush()
-        candidate_did.flush()
-        click.flush()
-        del history_values, candidate_did, click
-        history_path = split_dir / "history_did.i32"
-        with history_path.open("r+b") as stream:
-            stream.truncate(history_cursor * np.dtype("<i4").itemsize)
+                "{} count mismatch: impressions {}/{}, candidates {}/{}, history values {}/{}".format(
+                    split, impression_cursor, rows, candidate_cursor, candidate_count,
+                    history_cursor, history_capacity))
+        for array in (uid, impression_id, history_offsets, candidate_offsets,
+                      history_values, candidate_did, click):
+            if isinstance(array, np.memmap):
+                array.flush()
         split_metadata[split] = {
             "impressions": rows,
             "candidates": candidate_count,
@@ -334,20 +322,11 @@ def build(data_root, out_dir, data_manifest_path, limit_per_split=None):
         "vocab": vocab_meta,
         "splits": split_metadata,
         "news_rows": news_rows,
-        "limits": {
-            key: int(getattr(CONFIG, key))
-            for key in (
-                "max_title_tokens", "max_abstract_tokens", "max_history",
-                "max_history_titles", "max_history_abstracts",
-                "max_title_entities", "max_abstract_entities",
-                "max_history_title_entities_per_news",
-                "max_history_abstract_entities_per_news")
-        },
         "raw_data_manifest_sha256": sha256_file(data_manifest_path),
     }
     layout["schema_sha256"] = hashlib.sha256(json.dumps(
         {key: layout[key] for key in (
-            "storage_format", "schema_version", "limits")},
+            "storage_format", "schema_version")},
         sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     _atomic_json(compact_dir / "layout.json", layout)
     files = _compact_files(compact_dir)

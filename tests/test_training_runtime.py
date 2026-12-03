@@ -35,6 +35,17 @@ class TrainingRuntimeTest(unittest.TestCase):
         np.testing.assert_array_equal(np.concatenate([f["id"] for f, _, _ in batches]), np.arange(23))
         self.assertEqual(sum([rows for _, _, rows in batches], []), list(range(23)))
 
+    def test_rebatching_pads_both_variable_axes(self):
+        groups = [
+            ({"text": np.full((1, 2, 5), 2)}, {"click": np.ones(1), "labeled": np.ones(1)}, [0]),
+            ({"text": np.full((2, 3, 2), 3)}, {"click": np.zeros(2), "labeled": np.ones(2)}, [1, 2]),
+        ]
+        (first, _, ids), (tail, _, _) = effective_batches(groups, 2)
+        self.assertEqual(ids, [0, 1])
+        np.testing.assert_array_equal(first["text"][0], [[2] * 5, [2] * 5, [0] * 5])
+        np.testing.assert_array_equal(first["text"][1], [[3, 3, 0, 0, 0]] * 3)
+        np.testing.assert_array_equal(tail["text"], np.full((1, 3, 2), 3))
+
     def test_prefetch_propagates_producer_error(self):
         def source():
             yield 1

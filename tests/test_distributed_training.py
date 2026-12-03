@@ -90,7 +90,10 @@ class DistributedTrainingTest(unittest.TestCase):
             self.assertEqual(dict(encoder.last_queries), {})
             self.assertIsNone(encoder.entity_din.last_weights)
             for count in (3, 1, 2, 3):
-                batch = {k: tf.convert_to_tensor(v[:count]) for k, v in features.items()}
+                compact_batch, _, _ = store.batch("train", limit=count)
+                for key in ("title_entities", "title_entity_types"):
+                    compact_batch[key] = np.pad(compact_batch[key], ((0, 0), (0, count)))
+                batch = {k: tf.convert_to_tensor(v) for k, v in compact_batch.items()}
                 np.testing.assert_allclose(step(batch).numpy(), expected[:count], rtol=2e-3, atol=2e-4)
             self.assertEqual(step.experimental_get_tracing_count(), 1)
             if os.environ.get("MIND_TEST_PREDICT_STRESS") == "1":

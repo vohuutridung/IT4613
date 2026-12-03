@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 
+import numpy as np
+
 def batch_layout(effective_batch, batch_size, replicas):
     """batch_size is per replica; accumulation is derived, never a CLI input."""
     if min(effective_batch, batch_size, replicas) < 1:
@@ -45,9 +47,28 @@ def prefetch_batches(iterable, depth=2):
                 future.cancel()
 
 
+def _join_features(parts, count):
+    features = {}
+    for key in parts[0]:
+        values = [part[key] for part in parts]
+        shape = tuple(max(sizes) for sizes in zip(*(v.shape[1:] for v in values)))
+        if all(v.shape[1:] == shape for v in values):
+            features[key] = np.concatenate(values)
+            continue
+        # Compact inputs use PAD ID 0. Pad variable axes when groups meet at
+        # an effective-batch boundary, without dropping any token or news item.
+        joined = np.zeros((count, *shape), dtype=values[0].dtype)
+        start = 0
+        for value in values:
+            stop = start + len(value)
+            joined[(slice(start, stop), *(slice(n) for n in value.shape[1:]))] = value
+            start = stop
+        features[key] = joined
+    return features
+
+
 def effective_batches(groups, size):
     """Join impression-group tails without changing order or losing candidates."""
-    import numpy as np
     parts, labels, metadata = [], [], []
     count = 0
     for features, y, rows in groups:
@@ -62,9 +83,9 @@ def effective_batches(groups, size):
             count += stop - start
             start = stop
             if count == size:
-                yield ({key: np.concatenate([p[key] for p in parts]) for key in parts[0]},
+                yield (_join_features(parts, count),
                        np.concatenate(labels).astype(np.float32), metadata)
                 parts, labels, metadata, count = [], [], [], 0
     if count:
-        yield ({key: np.concatenate([p[key] for p in parts]) for key in parts[0]},
+        yield (_join_features(parts, count),
                np.concatenate(labels).astype(np.float32), metadata)

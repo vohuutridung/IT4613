@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from deployment.kaggle.runner import Runner, parser
-from mind_data_pipeline.compact_preprocess import build_behaviors
+from mind_data_pipeline.compact_preprocess import build_behaviors, build_news
+from mind_data_pipeline.config import COMPACT_SCHEMA_VERSION
 from mind_data_pipeline.preprocess import init_db, pack_ids
 from mind_news_metadata.batch_data import NewsBatchStore
 from mind_config import TRAINING_CONFIG
@@ -256,6 +257,10 @@ class RunnerCliTest(unittest.TestCase):
             self.assertEqual(
                 manifest["status"], "MIND_15FIELD_PREPARED_BUNDLE_READY")
             self.assertTrue(manifest["payload_sha256"])
+            manifest["schema_version"] = COMPACT_SCHEMA_VERSION - 1
+            (prepared / "prepared_bundle_manifest.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "run --mode prepare"):
+                runner.verify_bundle(prepared)
 
 
 class CompactStoreTest(unittest.TestCase):
@@ -271,24 +276,22 @@ class CompactStoreTest(unittest.TestCase):
         (vocab / "did.tsv").write_text(
             "0\t<PAD>\t0\n1\t<UNK>\t0\n2\tN1\t1\n3\tN2\t1\n4\tN3\t1\n",
             encoding="utf-8")
-        from mind_config import CONFIG_DATA
-        shared = CONFIG_DATA["shared_architecture"]
         dids = 5
         values = {
             "present": np.asarray([0, 0, 1, 1, 1], np.bool_),
             "source_split": np.zeros(dids, np.uint8),
             "cat": np.asarray([1, 1, 2, 2, 2], np.int32),
             "sub_cat": np.asarray([1, 1, 2, 2, 2], np.int32),
-            "title": np.zeros((dids, shared["max_title_tokens"]), np.int32),
-            "abstract": np.zeros((dids, shared["max_abstract_tokens"]), np.int32),
-            "title_entities": np.zeros((dids, shared["max_title_entities"]), np.int32),
-            "title_entity_types": np.zeros((dids, shared["max_title_entities"]), np.int32),
-            "abstract_entities": np.zeros((dids, shared["max_abstract_entities"]), np.int32),
-            "abstract_entity_types": np.zeros((dids, shared["max_abstract_entities"]), np.int32),
+            "title_spans": np.asarray([[0, 0], [0, 0], [0, 1], [1, 2], [2, 3]], np.int64),
+            "abstract_spans": np.zeros((dids, 2), np.int64),
+            "title_entities_spans": np.zeros((dids, 2), np.int64),
+            "abstract_entities_spans": np.zeros((dids, 2), np.int64),
         }
-        values["title"][2:, 0] = [12, 13, 14]
         for name, value in values.items():
             np.save(news / (name + ".npy"), value, allow_pickle=False)
+        np.asarray([12, 13, 14], dtype="<i4").tofile(news / "title.i32")
+        for field in ("abstract", "title_entities", "abstract_entities"):
+            (news / (field + ".i32")).touch()
         np.save(behavior / "uid.npy", np.asarray([2, 3], np.int32))
         np.save(behavior / "impression_id.npy", np.asarray([b"10", b"11"], dtype="S32"))
         np.save(behavior / "history_offsets.npy", np.asarray([0, 1, 3], np.int64))
@@ -313,7 +316,9 @@ class CompactStoreTest(unittest.TestCase):
         }
         (compact / "layout.json").write_text(json.dumps(layout), encoding="utf-8")
         (compact / "compact_manifest.json").write_text(
-            json.dumps({"status": "MIND_COMPACT_MEMMAP_READY"}), encoding="utf-8")
+            json.dumps({"status": "MIND_COMPACT_MEMMAP_READY",
+                        "identity": {"sha256": "fixture"},
+                        "schema_version": COMPACT_SCHEMA_VERSION}), encoding="utf-8")
         return prepared
 
     def _sqlite_fixture(self, root):
@@ -406,8 +411,11 @@ class CompactStoreTest(unittest.TestCase):
             sqlite_batch = sqlite.batch("train", limit=3)
             self.assertEqual(set(compact_batch[0]), set(sqlite_batch[0]))
             for key in compact_batch[0]:
+                actual = compact_batch[0][key]
+                expected = sqlite_batch[0][key]
+                padding = [(0, end - size) for size, end in zip(actual.shape, expected.shape)]
                 np.testing.assert_array_equal(
-                    compact_batch[0][key], sqlite_batch[0][key], err_msg=key)
+                    np.pad(actual, padding), expected, err_msg=key)
             np.testing.assert_array_equal(
                 compact_batch[1]["click"], sqlite_batch[1]["click"])
             np.testing.assert_array_equal(
@@ -426,8 +434,9 @@ class CompactStoreTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             data = root / "data"
+            history_text = " ".join(["N1"] + ["N2"] * 201)
             specs = {
-                "train": "1\tU1\tT\tN1 N2\tN3-1 N2-0\n",
+                "train": "1\tU1\tT\t{}\tN3-1 N2-0\n".format(history_text),
                 "dev": "2\tU1\tT\tN1\tN2-1\n",
                 "test": "3\tU1\tT\tN2\tN1\n",
             }
@@ -436,7 +445,7 @@ class CompactStoreTest(unittest.TestCase):
                 folder = data / ("MINDlarge_" + split)
                 folder.mkdir(parents=True)
                 (folder / "behaviors.tsv").write_text(text, encoding="utf-8")
-                history_count = 2 if split == "train" else 1
+                history_count = len(history_text.split()) if split == "train" else 1
                 candidate_count = 2 if split == "train" else 1
                 manifest["splits"]["MINDlarge_" + split] = {
                     "files": {"behaviors.tsv": {
@@ -456,10 +465,77 @@ class CompactStoreTest(unittest.TestCase):
                 compact / "behaviors/train/candidate_did.i32", dtype="<i4")
             test_click = np.fromfile(
                 compact / "behaviors/test/click.i8", dtype="i1")
-            np.testing.assert_array_equal(history, [3, 2])
+            np.testing.assert_array_equal(history, [3] * 201 + [2])
             np.testing.assert_array_equal(candidates, [4, 3])
             np.testing.assert_array_equal(test_click, [-1])
             np.testing.assert_array_equal(membership, [2, 3, 4])
+
+    def test_full_text_history_and_entities_reach_all_compact_features(self):
+        from mind_news_metadata.word_embedding import build_corpus_compact
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared = self._fixture(root)
+            compact = prepared / "compact"
+            data = root / "raw"
+            for split in ("train", "dev", "test"):
+                folder = data / ("MINDlarge_" + split)
+                folder.mkdir(parents=True)
+                (folder / "news.tsv").touch()
+            title = " ".join(["12"] * 35 + ["13"])
+            abstract = " ".join(["14"] * 55 + ["15"])
+            entities = [{"WikidataId": f"Q{i}", "Type": "T" if i % 2 else ""}
+                        for i in range(33)]
+            title_entities = json.dumps(entities[:12])
+            abstract_entities = json.dumps(entities)
+            short_entities = '[{"WikidataId":"QShort","Type":"U"}]'
+            (data / "MINDlarge_train/news.tsv").write_text(
+                f"N1\tc\ts\t{title}\t{abstract}\turl\t{title_entities}\t{abstract_entities}\n"
+                f"N2\tc\ts\t16\t\turl\t{short_entities}\t{short_entities}\n")
+            tokenizer = SimpleNamespace(
+                encode=lambda text, **_: [101, *map(int, text.split()), 102])
+            maps = {"did": {"N1": 2, "N2": 3}, "cat": {"c": 2}, "sub_cat": {"s": 2},
+                    "entity": {**{f"Q{i}": i + 2 for i in range(33)}, "QShort": 35},
+                    "entity_type": {"T": 2, "U": 3}}
+            build_news(data, compact, maps, tokenizer, 5)
+
+            behavior = compact / "behaviors/train"
+            history = [3] * 201 + [2]
+            np.asarray(history, dtype="<i4").tofile(behavior / "history_did.i32")
+            np.save(behavior / "history_offsets.npy", np.asarray([0, 0, len(history)]))
+            layout_path = compact / "layout.json"
+            layout = json.loads(layout_path.read_text())
+            layout["splits"]["train"]["history_values"] = len(history)
+            layout_path.write_text(json.dumps(layout))
+
+            store = CompactNewsBatchStore(prepared)
+            features, _, _ = store.batch("train", offset=2)
+            np.testing.assert_array_equal(features["his_id"][0], history)
+            for branch, last, length, entity_count in (
+                    ("title", 13, 36, 12), ("abstract", 15, 56, 33)):
+                self.assertEqual(features[f"cur_{branch}_tokens"][0, length - 1], last)
+                self.assertEqual(features[f"his_{branch}_tokens"][0, 201, length - 1], last)
+                ids = list(range(2, 2 + entity_count))
+                types = [2 if i % 2 else 0 for i in range(entity_count)]
+                np.testing.assert_array_equal(features[f"{branch}_entities"][0], ids)
+                np.testing.assert_array_equal(features[f"{branch}_entity_types"][0], types)
+                np.testing.assert_array_equal(
+                    features[f"his_{branch}_merge_entities"][0], [35] * 201 + ids)
+                np.testing.assert_array_equal(
+                    features[f"his_{branch}_merge_entity_types"][0], [3] * 201 + types)
+            self.assertEqual(features["his_cats"][0, 201], 2)
+            self.assertEqual(features["his_sub_cats"][0, 201], 2)
+            empty, _, _ = store.batch("train", limit=1)
+            self.assertEqual(empty["his_abstract_tokens"].shape, (1, 1, 1))
+            np.testing.assert_array_equal(empty["his_abstract_tokens"], 0)
+            np.testing.assert_array_equal(empty["his_abstract_merge_entities"], [[0]])
+
+            words = prepared / "vocab/word.tsv"
+            words.write_text("0\t[PAD]\n" + "".join(f"{i}\tw{i}\n" for i in range(1, 20)))
+            corpus = root / "corpus.txt"
+            build_corpus_compact(prepared, words, corpus)
+            docs = [line.split() for line in corpus.read_text().splitlines()]
+            self.assertEqual(docs[:2], [["w12"] * 35 + ["w13"], ["w14"] * 55 + ["w15"]])
 
     def test_compact_partition_count_matches_per_impression_sampling(self):
         with tempfile.TemporaryDirectory() as temporary:

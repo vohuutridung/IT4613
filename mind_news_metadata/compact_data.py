@@ -7,12 +7,55 @@ from pathlib import Path
 
 import numpy as np
 
-from mind_data_pipeline.config import CONFIG
+from mind_data_pipeline.config import COMPACT_SCHEMA_VERSION
 from mind_config import EXECUTION_CONFIG, TRAINING_CONFIG
 from .batch_data import (
     PAD_ID,
     UNK_ID,
 )
+
+
+def _read_binary(path, dtype, count):
+    if count == 0 and path.stat().st_size == 0:
+        return np.empty(0, dtype=dtype)
+    return np.memmap(path, mode="r", dtype=dtype, shape=(count,))
+
+
+def load_news_sequences(root, field, item_width=1):
+    spans = np.load(root / (field + "_spans.npy"), mmap_mode="r")
+    path = root / (field + ".i32")
+    count, remainder = divmod(path.stat().st_size, item_width * np.dtype("<i4").itemsize)
+    if remainder:
+        raise ValueError("invalid compact news sequence file: {}".format(path))
+    values = _read_binary(path, "<i4", count * item_width)
+    return spans, values if item_width == 1 else values.reshape(count, item_width)
+
+
+def _pad_news_tokens(spans, tokens, dids):
+    unique, inverse = np.unique(dids, return_inverse=True)
+    starts, stops = spans[unique].T
+    lengths = stops - starts
+    positions = np.arange(max(1, int(lengths.max(initial=0))))
+    padded = np.full((len(unique), len(positions)), PAD_ID, dtype=np.int32)
+    rows, cols = np.nonzero(positions < lengths[:, None])
+    padded[rows, cols] = tokens[starts[rows] + cols]
+    return padded[inverse.reshape(dids.shape)]
+
+
+def _merge_news_entities(spans, pairs, dids):
+    """Flatten each row's entity/type pairs in news order, then pad the batch."""
+    starts, stops = np.moveaxis(spans[dids], -1, 0)
+    lengths = stops - starts
+    row_lengths = lengths.sum(axis=1)
+    width = max(1, int(row_lengths.max(initial=0)))
+    padded = np.full((len(dids), width, 2), PAD_ID, dtype=np.int32)
+    # Convert positions in the concatenated stream to offsets in the news file.
+    flat_lengths = lengths.ravel()
+    packed_ends = np.cumsum(flat_lengths)
+    source_shifts = starts.ravel() - (packed_ends - flat_lengths)
+    source = np.arange(int(row_lengths.sum())) + np.repeat(source_shifts, flat_lengths)
+    padded[np.arange(width) < row_lengths[:, None]] = pairs[source]
+    return padded
 
 
 class CompactNewsBatchStore:
@@ -22,6 +65,9 @@ class CompactNewsBatchStore:
         compact = self.root / "compact"
         self.manifest = json.loads(
             (compact / "compact_manifest.json").read_text(encoding="utf-8"))
+        if self.manifest.get("schema_version") != COMPACT_SCHEMA_VERSION:
+            raise ValueError("compact bundle uses an old schema; run --mode prepare "
+                             "from raw MIND with a new --work-root")
         self.layout = json.loads(
             (compact / "layout.json").read_text(encoding="utf-8"))
         self.compact = compact
@@ -31,14 +77,15 @@ class CompactNewsBatchStore:
 
     def _load_news(self):
         root = self.compact / "news"
-        names = (
-            "present", "source_split", "cat", "sub_cat", "title", "abstract",
-            "title_entities", "title_entity_types",
-            "abstract_entities", "abstract_entity_types")
+        names = ("present", "source_split", "cat", "sub_cat")
         self.news = {
             name: np.load(root / (name + ".npy"), mmap_mode="r")
             for name in names
         }
+        self.text = {branch: load_news_sequences(root, branch)
+                     for branch in ("title", "abstract")}
+        self.entities = {branch: load_news_sequences(root, branch + "_entities", item_width=2)
+                         for branch in ("title", "abstract")}
 
     def _load_did_tokens(self):
         tokens = []
@@ -65,15 +112,9 @@ class CompactNewsBatchStore:
                     root / "history_offsets.npy", mmap_mode="r"),
                 "candidate_offsets": np.load(
                     root / "candidate_offsets.npy", mmap_mode="r"),
-                "history_did": np.memmap(
-                    root / "history_did.i32", mode="r", dtype="<i4",
-                    shape=(histories,)),
-                "candidate_did": np.memmap(
-                    root / "candidate_did.i32", mode="r", dtype="<i4",
-                    shape=(candidates,)),
-                "click": np.memmap(
-                    root / "click.i8", mode="r", dtype="i1",
-                    shape=(candidates,)),
+                "history_did": _read_binary(root / "history_did.i32", "<i4", histories),
+                "candidate_did": _read_binary(root / "candidate_did.i32", "<i4", candidates),
+                "click": _read_binary(root / "click.i8", "i1", candidates),
             }
         return self._behaviors[split]
 
@@ -226,29 +267,22 @@ class CompactNewsBatchStore:
         n_news = len(self.news["present"])
         safe = np.clip(dids, 0, n_news - 1)
         valid = (dids >= 0) & (dids < n_news) & self.news["present"][safe]
-        for target, source in (("cat", "cat"), ("sub_cat", "sub_cat"),
-                               ("cur_title_tokens", "title"), ("cur_abstract_tokens", "abstract"),
-                               ("title_entities", "title_entities"),
-                               ("title_entity_types", "title_entity_types"),
-                               ("abstract_entities", "abstract_entities"),
-                               ("abstract_entity_types", "abstract_entity_types")):
-            values = np.array(self.news[source][safe], dtype=np.int32, copy=True)
-            if target in ("cat", "sub_cat"):
-                values[values == 0] = UNK_ID
+        for field in ("cat", "sub_cat"):
+            values = np.array(self.news[field][safe], dtype=np.int32, copy=True)
+            values[values == PAD_ID] = UNK_ID
             values[~valid] = PAD_ID
-            f[target] = values
+            f[field] = values
 
         # Gather each impression's history once, then expand to its candidates.
         # No Python loop over candidates, history items or feature slots.
         unique, inverse = np.unique(impression_indices, return_inverse=True)
         starts = np.asarray(data["history_offsets"][unique])
-        lengths = np.minimum(np.asarray(data["history_offsets"][unique + 1]) - starts,
-                             int(CONFIG.max_history))
-        positions = np.arange(int(CONFIG.max_history))[None, :]
-        history = np.zeros((len(unique), int(CONFIG.max_history)), dtype=np.int32)
-        history_valid = positions < lengths[:, None]
-        indices = starts[:, None] + positions
-        history[history_valid] = data["history_did"][indices[history_valid]]
+        lengths = np.asarray(data["history_offsets"][unique + 1]) - starts
+        width = max(1, int(lengths.max()))
+        positions = np.arange(width)
+        history = np.full((len(unique), width), PAD_ID, dtype=np.int32)
+        rows, cols = np.nonzero(positions < lengths[:, None])
+        history[rows, cols] = data["history_did"][starts[rows] + cols]
         f["his_id"] = history[inverse]
         safe_history = np.clip(history, 0, n_news - 1)
         present = ((history != PAD_ID) & (history >= 0) & (history < n_news)
@@ -257,19 +291,20 @@ class CompactNewsBatchStore:
             values = np.array(self.news[source][safe_history], dtype=np.int32, copy=True)
             values[~present] = PAD_ID
             f[target] = values[inverse]
-        for branch, width in (("title", int(CONFIG.max_history_titles)),
-                              ("abstract", int(CONFIG.max_history_abstracts))):
-            history_ids = safe_history[:, :width]
-            mask = present[:, :width]
-            values = np.array(self.news[branch][history_ids], dtype=np.int32, copy=True)
-            values[~mask] = PAD_ID
-            f["his_" + branch + "_tokens"] = values[inverse]
-            for suffix in ("entities", "entity_types"):
-                values = np.array(self.news[branch + "_" + suffix][history_ids, :2],
-                                  dtype=np.int32, copy=True)
-                values[~mask] = PAD_ID
-                target = "his_" + branch + "_merge_" + suffix
-                f[target] = values.reshape(len(unique), width * 2)[inverse]
+        current_dids = np.where(valid, safe, PAD_ID)
+        history_dids = np.where(present, safe_history, PAD_ID)
+        for branch in ("title", "abstract"):
+            spans, tokens = self.text[branch]
+            f["cur_" + branch + "_tokens"] = _pad_news_tokens(
+                spans, tokens, current_dids)
+            f["his_" + branch + "_tokens"] = _pad_news_tokens(
+                spans, tokens, history_dids)[inverse]
+            spans, pairs = self.entities[branch]
+            current = _merge_news_entities(spans, pairs, current_dids[:, None])
+            merged = _merge_news_entities(spans, pairs, history_dids)[inverse]
+            f[branch + "_entities"], f[branch + "_entity_types"] = current[:, :, 0], current[:, :, 1]
+            f["his_" + branch + "_merge_entities"] = merged[:, :, 0]
+            f["his_" + branch + "_merge_entity_types"] = merged[:, :, 1]
 
         raw_click = np.asarray(data["click"][candidate_indices], dtype=np.int32)
         labels = np.maximum(raw_click, 0)

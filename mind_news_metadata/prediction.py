@@ -46,9 +46,13 @@ def validate_inference_implementation(saved, current):
 
 
 def make_predict_step(model, sample):
-    """One graph for all batch lengths, returning only candidate probabilities."""
-    signature = {key: tf.TensorSpec([None] + list(value.shape[1:]), tf.int32)
-                 for key, value in sample.items()}
+    """One graph for varying batch, history, entity and token lengths."""
+    signature = {}
+    for key, value in sample.items():
+        dimensions = list(value.shape[1:])
+        if key.startswith("his_") or key.endswith(("_tokens", "_entities", "_entity_types")):
+            dimensions = [None] * len(dimensions)
+        signature[key] = tf.TensorSpec([None, *dimensions], tf.int32)
 
     @tf.function(input_signature=[signature])
     def predict_step(features):

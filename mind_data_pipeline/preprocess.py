@@ -203,13 +203,13 @@ def unpack_ids(blob, length=None):
     return values
 
 
-def encode_text(tokenizer, text, max_len):
+def encode_text(tokenizer, text, max_len=None):
     # Match the notebook path: encode with special boundaries, strip [1:-1],
     # then right-pad/truncate. Empty text becomes an all-PAD row.
-    if not text:
-        return [PAD_ID] * max_len
-    raw = tokenizer.encode(text, add_special_tokens=True)
-    ids = raw[1:-1][:max_len]
+    ids = tokenizer.encode(text, add_special_tokens=True, truncation=False)[1:-1] if text else []
+    if max_len is None:
+        return ids
+    ids = ids[:max_len]
     return ids + [PAD_ID] * (max_len - len(ids))
 
 
