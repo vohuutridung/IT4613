@@ -20,7 +20,7 @@ from .field_encoder import (TitleAbstractMetadataEncoder, load_glove_artifact,
                             load_pretrained_matrix, sha256_file)
 from .recommendation_model import NoBodyRecommendationModel, pointwise_bce_sum
 from .training_runtime import (batch_layout, bucketed_training_update, effective_batches,
-                               microbatch_selections, prefetch_batches)
+                               iter_compact_eval_scores, microbatch_selections, prefetch_batches)
 from .distributed_training import DistributedTrainer, make_strategy
 from .recommendation_protocol import (aggregate_impression_metrics,
                                       learning_rate_at, partition_for_impression)
@@ -34,6 +34,21 @@ DEFAULT_DB = (DEFAULT_PREPARED if
               else DEFAULT_PREPARED / "stage01.sqlite")
 DEFAULT_OUT = ROOT / "artifacts/recommendation_runs"
 FIELD_ORDER = TitleAbstractMetadataEncoder.FIELD_ORDER
+_PRE_PACKED_EVALUATION = {
+    "mind_news_metadata/full_pipeline.py":
+        "3c33495ede612224ddff9c8111a0bdc01ffc11b51b05342c3c8ec18e41173cd3",
+    "mind_news_metadata/prediction.py":
+        "614162b984f07b70fbdc3597826d6f86cfb78abc124229d66aad5fb90a4d0fb2",
+    "mind_news_metadata/training_runtime.py":
+        "eb7feb07bc850aa360aa2eaafcb0fb6ba06b7246c3bd5091b9d296265c968bcd",
+}
+
+
+def matches_pre_packed_evaluation(saved, current):
+    """Recognize the previous training runtime across the evaluation-only changes."""
+    return (isinstance(saved, dict)
+            and all(saved.get(key) == old_hash for key, old_hash in _PRE_PACKED_EVALUATION.items())
+            and {**saved, **{key: current.get(key) for key in _PRE_PACKED_EVALUATION}} == current)
 
 
 def _json_hash(obj):
@@ -703,6 +718,11 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
                       },
                       total_optimizer_updates=total_updates,
                       implementation_fingerprint=implementation_fingerprint())
+    if resume and matches_pre_packed_evaluation(
+            prior_config.get("implementation_fingerprint"), run_config["implementation_fingerprint"]):
+        # Preserve the original run config hash when resuming a training run
+        # across this evaluation-only update. All other fields still match below.
+        run_config["implementation_fingerprint"] = prior_config["implementation_fingerprint"]
     config_hash = _json_hash(run_config)
     if resume:
         if prior.get("config_sha256") != config_hash or prior.get("config") != run_config:
@@ -977,32 +997,58 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
 
 def evaluate(model, store, split="dev", profile="dev_raw", train_dids=None,
              batch_size=EXECUTION_CONFIG.evaluation_batch_size, max_candidates=None):
+    if batch_size < 1:
+        raise ValueError("evaluation batch size must be positive")
+    compact = isinstance(store, CompactNewsBatchStore)
+    step = None
     current_id = None
     labels, scores, positions = [], [], []
     seen = 0
 
+    def score_batch(features, y, metadata):
+        nonlocal step
+        if split != "test" and not bool(y["labeled"].all()):
+            raise ValueError("labeled evaluation split contains unlabeled candidates")
+        if split == "test" and bool(y["labeled"].any()):
+            raise ValueError("test DB unexpectedly contains labels")
+        masked = _candidate_mask(features, metadata, profile, train_dids)
+        if compact:
+            if step is None:
+                from .prediction import make_predict_step
+                step = make_predict_step(model, masked)
+            raw = step(_to_tensors(masked))
+        else:
+            raw = model(_to_tensors(masked), training=False)["probabilities"]
+        prob = raw.numpy()
+        if prob.shape != (len(metadata),):
+            raise ValueError("evaluation needs one probability per candidate")
+        if not np.isfinite(prob).all():
+            raise ValueError("non-finite predicted probabilities")
+        return prob
+
+    def scored_batches():
+        if compact:
+            yield from iter_compact_eval_scores(store, split, batch_size, max_candidates, score_batch)
+            return
+        remaining = None if max_candidates is None else int(max_candidates)
+        for features, y, metadata in iter_ordered_batches(store, split, batch_size):
+            if remaining is not None and remaining <= 0:
+                break
+            if remaining is not None and remaining < len(metadata):
+                features = _slice_features(features, 0, remaining)
+                y = _slice_features(y, 0, remaining)
+                metadata = metadata[:remaining]
+            yield metadata, y["click"], score_batch(features, y, metadata)
+            if remaining is not None:
+                remaining -= len(metadata)
+
     def completed_groups():
         nonlocal current_id, labels, scores, positions, seen
-        for features, y, metadata in iter_ordered_batches(store, split, batch_size):
-            if max_candidates is not None and seen >= int(max_candidates):
-                break
-            take = len(metadata) if max_candidates is None else min(len(metadata), int(max_candidates) - seen)
-            features = {k: v[:take] for k, v in features.items()}
-            y = {k: v[:take] for k, v in y.items()}
-            metadata = metadata[:take]
-            if split != "test" and not bool(y["labeled"].all()):
-                raise ValueError("labeled evaluation split contains unlabeled candidates")
-            if split == "test" and bool(y["labeled"].any()):
-                raise ValueError("test DB unexpectedly contains labels")
-            masked = _candidate_mask(features, metadata, profile, train_dids)
-            out = model(_to_tensors(masked), training=False)
-            prob = out["probabilities"].numpy()
-            if not np.isfinite(prob).all():
-                raise ValueError("non-finite predicted probabilities")
+        for metadata, click, prob in scored_batches():
             seen += len(metadata)
             if split == "test":
                 continue
-            for row, label, score in zip(metadata, y["click"], prob):
+            for row, label, score in zip(metadata, click, prob):
                 imp = row["impression_id"]
                 if current_id is not None and imp != current_id:
                     yield (current_id, labels, scores, positions)

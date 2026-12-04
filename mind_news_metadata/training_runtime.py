@@ -1,6 +1,7 @@
 """Batch assembly and bounded, ordered CPU prefetch (no TensorFlow dependency)."""
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
+from itertools import groupby
 
 import numpy as np
 
@@ -125,3 +126,37 @@ def bucketed_training_update(store, candidates, impressions, microbatch_size):
         features.append(batch)
         labels.append(y["click"])
     return tuple(features), np.concatenate(labels).astype(np.float32)
+
+
+def iter_compact_eval_scores(store, split, batch_size, max_candidates, score_batch):
+    """Score length-bucketed batches and restore canonical order window by window."""
+    count = store.count_candidates(split)
+    if max_candidates is not None:
+        count = min(count, int(max_candidates))
+    window_size = 4 * batch_size
+
+    def build_batches():
+        for offset in range(0, count, window_size):
+            limit = min(window_size, count - offset)
+            candidates, impressions = store.select_candidates(split, limit=limit, offset=offset)
+            order = np.argsort(store.history_lengths(split, impressions), kind="stable")
+            for start in range(0, len(order), batch_size):
+                rows = order[start:start + batch_size]
+                features, labels, metadata = store.batch_selection(
+                    split, candidates[rows], impressions[rows], packed_text=True)
+                yield (offset, len(candidates)), rows, features, labels, metadata
+
+    batches = prefetch_batches(build_batches(), depth=1)
+    try:
+        for (_, size), window in groupby(batches, key=lambda batch: batch[0]):
+            labels = np.empty(size, dtype=np.int32)
+            scores = np.empty(size, dtype=np.float64)
+            metadata = [None] * size
+            for _, rows, features, y, batch_metadata in window:
+                scores[rows] = score_batch(features, y, batch_metadata)
+                labels[rows] = y["click"]
+                for row, item in zip(rows, batch_metadata):
+                    metadata[row] = item
+            yield metadata, labels, scores
+    finally:
+        batches.close()

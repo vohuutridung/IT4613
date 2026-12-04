@@ -321,6 +321,35 @@ class CompactStoreTest(unittest.TestCase):
                         "schema_version": COMPACT_SCHEMA_VERSION}), encoding="utf-8")
         return prepared
 
+    def test_packed_evaluation_buckets_then_restores_candidate_order(self):
+        from mind_news_metadata.training_runtime import iter_compact_eval_scores
+
+        with tempfile.TemporaryDirectory() as folder:
+            prepared = self._fixture(Path(folder))
+            behavior = prepared / "compact/behaviors/train"
+            np.save(behavior / "history_offsets.npy", np.asarray([0, 2, 3]))
+            store = CompactNewsBatchStore(prepared)
+            forward_order = []
+
+            def score(features, labels, metadata):
+                self.assertIn("text_news", features)
+                self.assertNotIn("his_title_tokens", features)
+                self.assertEqual(len(features["his_text_rows"]), len(metadata))
+                forward_order.extend(row["candidate_id"] for row in metadata)
+                return features["did"] / 10
+
+            ((metadata, labels, scores),) = iter_compact_eval_scores(store, "train", 1, None, score)
+            self.assertEqual(forward_order, [3, 1, 2])
+            self.assertEqual([row["candidate_id"] for row in metadata], [1, 2, 3])
+            np.testing.assert_array_equal(labels, [1, 0, 1])
+            np.testing.assert_allclose(scores, [0.3, 0.4, 0.2])
+            forward_order.clear()
+            ((metadata, labels, scores),) = iter_compact_eval_scores(store, "train", 1, 1, score)
+            self.assertEqual(forward_order, [1])
+            self.assertEqual([row["position"] for row in metadata], [0])
+            np.testing.assert_array_equal(labels, [1])
+            np.testing.assert_allclose(scores, [0.3])
+
     def _sqlite_fixture(self, root):
         path = root / "stage01.sqlite"
         conn = init_db(path)

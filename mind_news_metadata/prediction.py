@@ -16,7 +16,7 @@ from .batch_data import make_batch_store
 from .full_pipeline import (DEFAULT_DB, ROOT, TRAINING_CONFIG, EXECUTION_CONFIG,
                             _candidate_mask, _json_hash, _to_tensors,
                             implementation_fingerprint, iter_ordered_batches,
-                            locked_artifacts, make_model)
+                            locked_artifacts, make_model, matches_pre_packed_evaluation)
 from .submission_format import format_impression_line, write_submission_zip
 
 
@@ -60,7 +60,7 @@ _PRE_PACKED_TEXT = {
 
 
 def validate_inference_implementation(saved, current):
-    if saved == current:
+    if saved == current or matches_pre_packed_evaluation(saved, current):
         return
     path = "mind_news_metadata/prediction.py"
     if isinstance(saved, dict) and saved.get(path) in (

@@ -50,6 +50,7 @@ class DistributedTrainingTest(unittest.TestCase):
         tf.keras.mixed_precision.set_global_policy("float32")
 
     def test_inference_accepts_only_the_known_execution_migration(self):
+        from mind_news_metadata.full_pipeline import _PRE_PACKED_EVALUATION
         from mind_news_metadata.prediction import (
             _LEGACY_PREDICTION_SHA256, _GRAPH_PREDICTION_SHA256,
             _PRE_PARALLEL_PIPELINE_SHA256, _PRE_MICROBATCH_PADDING, _PRE_PACKED_TEXT,
@@ -59,7 +60,7 @@ class DistributedTrainingTest(unittest.TestCase):
         current = {path: "updated", "model.py": "original"}
         validate_inference_implementation(saved, current)
         validate_inference_implementation(current, current)
-        for previous in (_PRE_MICROBATCH_PADDING, _PRE_PACKED_TEXT):
+        for previous in (_PRE_MICROBATCH_PADDING, _PRE_PACKED_TEXT, _PRE_PACKED_EVALUATION):
             old_v3 = {**previous, "model.py": "original"}
             current_v3 = {**dict.fromkeys(previous, "current"), "model.py": "original"}
             validate_inference_implementation(old_v3, current_v3)
@@ -287,6 +288,30 @@ class DistributedTrainingTest(unittest.TestCase):
             expected = np.stack([(fields[:, i] * fields[:, j]).sum(axis=1)
                                  for i, j in FieldInteraction.PAIRS], axis=1)
             np.testing.assert_allclose(dense_result["pairwise_dots"], expected, rtol=2e-5, atol=2e-6)
+
+    def test_evaluate_reuses_packed_graph_and_keeps_metric_order(self):
+        from test_kaggle_workflow import CompactStoreTest
+        from mind_news_metadata.compact_data import CompactNewsBatchStore
+        from mind_news_metadata.full_pipeline import evaluate
+        from mind_news_metadata.prediction import make_predict_step
+
+        class Scorer(tf.keras.Model):
+            def call(self, inputs, training=False):
+                ids = tf.cast(inputs["did"], tf.float32)
+                return {"probabilities": ids / 10}
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = CompactNewsBatchStore(CompactStoreTest()._fixture(Path(folder)))
+            model = Scorer()
+            with patch("mind_news_metadata.prediction.make_predict_step", wraps=make_predict_step) as make_step:
+                report = evaluate(model, store, split="train", profile="test", train_dids={3}, batch_size=1)
+            self.assertEqual(make_step.call_count, 1)
+            self.assertIn("text_news", make_step.call_args.args[1])
+            self.assertEqual(report["candidates"], 3)
+            self.assertEqual(report["metrics"]["group_count"], 2)
+            self.assertEqual(report["metrics"]["valid_groups_only"], {
+                "auc": 1.0, "mrr_all_positives": 1.0, "ndcg@5": 1.0, "ndcg@10": 1.0,
+            })
 
     def test_overflow_retries_without_advancing_adam(self):
         _, optimizer, trainer = self.build(precision="mixed_float16")

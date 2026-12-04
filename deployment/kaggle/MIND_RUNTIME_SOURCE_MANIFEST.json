@@ -97,9 +97,9 @@
       "sha256": "c496172c023032fb393855bb00e00cd57e2e02e6cfeaf90e6ab6cb5d36d7c9d4"
     },
     {
-      "bytes": 62778,
+      "bytes": 64929,
       "path": "mind_news_metadata/full_pipeline.py",
-      "sha256": "3c33495ede612224ddff9c8111a0bdc01ffc11b51b05342c3c8ec18e41173cd3"
+      "sha256": "f52aff7747055504b9e347931220166ba41f92649d901488cbd07c4ec630f84c"
     },
     {
       "bytes": 6871,
@@ -107,9 +107,9 @@
       "sha256": "296c579dce48f011265b99e9d681f71a2d3ed03aabb02580907d17d7d47180b4"
     },
     {
-      "bytes": 30178,
+      "bytes": 30258,
       "path": "mind_news_metadata/prediction.py",
-      "sha256": "614162b984f07b70fbdc3597826d6f86cfb78abc124229d66aad5fb90a4d0fb2"
+      "sha256": "eac459521c5bdd97be3f5924ad2f739e2df7f0e35f27a55fe2e8aa6819103ac6"
     },
     {
       "bytes": 7773,
@@ -132,9 +132,9 @@
       "sha256": "be7f8c7a75c2e1d9e3a0a0bede11ba597bfe1f954e3f2b865bcf8a38fb8910bb"
     },
     {
-      "bytes": 5423,
+      "bytes": 7095,
       "path": "mind_news_metadata/training_runtime.py",
-      "sha256": "eb7feb07bc850aa360aa2eaafcb0fb6ba06b7246c3bd5091b9d296265c968bcd"
+      "sha256": "4b01abe947de5ba21c4ff32de34c5be93d756af973ab9267e19530f72219f465"
     },
     {
       "bytes": 20749,
@@ -157,7 +157,7 @@
       "sha256": "cbdede30eae961029972d42f37cf49fb8872981c725034cbf29bb1626baa4895"
     }
   ],
-  "payload_sha256": "ea7e0da8eeffcfcd7f9f45b0fc0522eda06f3405e0d2c4e9996b1a5e7026461d",
+  "payload_sha256": "7b4a9a21a040f0d140ea0c9294b32fc177fe63185c3f21e9259b8cf9e6a58773",
   "schema_version": 1,
   "upstream_commit": "f632bdf7b1136dff142835f9fe69c8ce5f8c166d",
   "variant": "mind_no_body_15field"
