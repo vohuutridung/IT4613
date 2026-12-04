@@ -284,9 +284,11 @@ Training:
 - Effective batch phải chia hết cho `batch-size × replicas`.
 - Mixed precision FP16, FP32 loss/attention normalization/gradient accumulation và dynamic loss scaling.
 - Ordered CPU prefetch `2` batches; vectorized memmap feature/history gathering.
-- Bundle v3 tập hợp candidate theo microbatch trước khi pad độ dài lịch sử, token và entity. Mỗi GPU chỉ nhận input của microbatch đang chạy.
+- Bundle v3 gom candidate có độ dài lịch sử gần nhau trong mỗi effective batch. Mỗi GPU chỉ nhận input của microbatch đang chạy.
+- Mỗi microbatch encode title và abstract một lần theo DID. Attention pooling trên token thật bỏ qua PAD, còn DIN vẫn tính riêng cho từng candidate.
+- Ma trận tích vô hướng của 15 field được tính trong một phép nhân ma trận theo batch rồi lấy 105 cặp theo thứ tự cũ.
 - Tích lũy gradient trên từng GPU và gộp sparse embedding gradient theo index sau mỗi microbatch. Các GPU đồng bộ gradient khi cập nhật Adam.
-- Batch cuối được padding với trọng số loss bằng 0 và chuẩn hóa theo số candidates thực tế.
+- Loss batch cuối được chuẩn hóa theo số candidate thực tế. GPU thiếu candidate ở lượt cuối dùng một dòng có trọng số loss bằng 0.
 - Negative partitions: `5`.
 - Default partition: `0`.
 - Seed: `20261110`.
@@ -330,8 +332,9 @@ Nếu không đặt `MIND_TEST_GPUS`, test dùng hai logical CPU. Đặt thêm
 Độ dài đầu vào:
 
 - Title, abstract và lịch sử đọc dùng toàn bộ dữ liệu. Bài ứng viên và từng
-  bài trong lịch sử đóng góp toàn bộ entity của title và abstract. Batch được
-  pad theo độ dài thực tế và attention bỏ qua padding.
+  bài trong lịch sử đóng góp toàn bộ entity của title và abstract. Khi train,
+  token được gom theo DID dưới dạng mảng phẳng. Trục lịch sử và entity được
+  pad theo độ dài thực tế của microbatch.
 - Batch có bài dài hoặc nhiều lịch sử dùng thêm RAM và VRAM. Có thể giảm
   `--batch-size`, `--effective-batch` hoặc `--predict-batch-size` khi cần.
 

@@ -1,7 +1,6 @@
 """Batch assembly and bounded, ordered CPU prefetch (no TensorFlow dependency)."""
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
-from itertools import islice
 
 import numpy as np
 
@@ -112,12 +111,17 @@ def microbatch_selections(selections, size):
         yield candidates[:count].copy(), impressions[:count].copy()
 
 
-def effective_microbatches(groups, steps):
-    """Group padded microbatches into updates without joining their features."""
-    groups = iter(groups)
-    while batches := list(islice(groups, steps)):
-        features, labels, rows = zip(*batches)
-        if not all(y["labeled"].all() for y in labels):
+def bucketed_training_update(store, candidates, impressions, microbatch_size):
+    """Group similar history lengths inside one already-selected Adam update."""
+    order = np.argsort(store.history_lengths("train", impressions), kind="stable")
+    features, labels = [], []
+    for start in range(0, len(order), microbatch_size):
+        rows = order[start:start + microbatch_size]
+        batch, y, _ = store.batch_selection(
+            "train", candidates[rows], impressions[rows],
+            include_metadata=False, packed_text=True)
+        if not y["labeled"].all():
             raise ValueError("train iterator returned unlabeled rows")
-        yield (features, np.concatenate([y["click"] for y in labels]).astype(np.float32),
-               [row for batch in rows for row in batch])
+        features.append(batch)
+        labels.append(y["click"])
+    return tuple(features), np.concatenate(labels).astype(np.float32)

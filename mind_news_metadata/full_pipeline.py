@@ -19,7 +19,7 @@ from .compact_data import CompactNewsBatchStore
 from .field_encoder import (TitleAbstractMetadataEncoder, load_glove_artifact,
                             load_pretrained_matrix, sha256_file)
 from .recommendation_model import NoBodyRecommendationModel, pointwise_bce_sum
-from .training_runtime import (batch_layout, effective_batches, effective_microbatches,
+from .training_runtime import (batch_layout, bucketed_training_update, effective_batches,
                                microbatch_selections, prefetch_batches)
 from .distributed_training import DistributedTrainer, make_strategy
 from .recommendation_protocol import (aggregate_impression_metrics,
@@ -414,17 +414,21 @@ def _candidate_mask(features, metadata, profile, train_dids=None,
     return copied
 
 
-def iter_train_batches(store, partition, seed=TRAINING_CONFIG["partition_base_seed"],
-                       impression_group=EXECUTION_CONFIG.training_impression_group_size,
-                       max_impressions=None, microbatch_size=None):
-    """Yield sampled arrays in deterministic shuffled-impression order."""
+def _train_impression_groups(store, seed, impression_group, max_impressions):
     ids = store.impression_ids("train")
     rng = np.random.RandomState(seed)
     order = ids[rng.permutation(len(ids))]
     if max_impressions is not None:
         order = order[:int(max_impressions)]
-    groups = (order[start:start + impression_group]
-              for start in range(0, len(order), impression_group))
+    for start in range(0, len(order), impression_group):
+        yield order[start:start + impression_group]
+
+
+def iter_train_batches(store, partition, seed=TRAINING_CONFIG["partition_base_seed"],
+                       impression_group=EXECUTION_CONFIG.training_impression_group_size,
+                       max_impressions=None, microbatch_size=None):
+    """Yield sampled arrays in deterministic shuffled-impression order."""
+    groups = _train_impression_groups(store, seed, impression_group, max_impressions)
     if microbatch_size is None:
         batches = (store.batch("train", impression_ids=group, partition=partition,
                                partition_seed=seed) for group in groups)
@@ -445,6 +449,28 @@ def iter_train_batches(store, partition, seed=TRAINING_CONFIG["partition_base_se
         if len(set(candidate_ids)) != len(candidate_ids):
             raise ValueError("training batch contains duplicate candidate IDs")
         yield f, y, metadata
+
+
+def iter_compact_training_updates(store, partition, seed, effective_batch, microbatch_size,
+                                  max_impressions=None, replay=0, saved_last_key=None):
+    groups = _train_impression_groups(
+        store, seed, EXECUTION_CONFIG.training_impression_group_size, max_impressions)
+    selections = (store.select_candidates("train", impression_ids=group,
+                                          partition=partition, partition_seed=seed)
+                  for group in groups)
+    for candidates, impressions in microbatch_selections(selections, effective_batch):
+        cursor = store.candidate_cursor("train", candidates[-1], impressions[-1])
+        if replay:
+            replay -= len(candidates)
+            if replay < 0 or (replay == 0 and _candidate_cursor_key(cursor) != saved_last_key):
+                raise ValueError("cannot resume: deterministic replay candidate key differs")
+            continue
+        # The cursor belongs to the original stream order. Bucketing only
+        # permutes execution within the update, including its aligned labels.
+        features, labels = bucketed_training_update(store, candidates, impressions, microbatch_size)
+        yield features, labels, cursor
+    if replay:
+        raise ValueError("cannot resume: iterator ended before saved sampling cursor")
 
 
 def count_partition_candidates(store, partition, seed=TRAINING_CONFIG["partition_base_seed"],
@@ -797,16 +823,13 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
                "benchmark_warmup_updates": 5, "steady_state_updates": 0,
                "steady_state_candidates": 0, "steady_state_seconds": 0.0}
 
-    compact_batches = isinstance(store, CompactNewsBatchStore)
-
     def remaining_groups():
         replay = sampling_cursor if resume else 0
         replay_key = None
         if update >= total_updates and not replay:
             return
         for features, labels, metadata in iter_train_batches(
-                store, partition, seed, max_impressions=max_impressions,
-                microbatch_size=microbatch if compact_batches else None):
+                store, partition, seed, max_impressions=max_impressions):
             if replay:
                 skipped = min(replay, len(metadata))
                 replay_key = _candidate_cursor_key(metadata[skipped - 1])
@@ -828,11 +851,14 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
     # SQLite's legacy reader is thread-affine. The production compact reader
     # uses read-only memmaps and can run on the prefetch producer thread.
     active_prefetch = prefetch if hasattr(store, "compact") else 0
-    if compact_batches:
-        updates = effective_microbatches(remaining_groups(), effective_batch // microbatch)
+    if isinstance(store, CompactNewsBatchStore):
+        updates = iter_compact_training_updates(
+            store, partition, seed, effective_batch, microbatch, max_impressions,
+            replay=sampling_cursor if resume else 0, saved_last_key=saved_last_candidate_key)
         train_update = trainer.train_microbatches
     else:
-        updates = effective_batches(remaining_groups(), effective_batch)
+        updates = ((features, labels, metadata[-1]) for features, labels, metadata
+                   in effective_batches(remaining_groups(), effective_batch))
         train_update = trainer.train_batch
     batches = prefetch_batches(updates, active_prefetch)
     start_time = time.time()
@@ -845,7 +871,7 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
         while True:
             fetch_started = time.perf_counter()
             try:
-                features, y, metadata = next(batches)
+                features, y, cursor = next(batches)
             except StopIteration:
                 break
             profile["data_batch_wait_seconds"] += time.perf_counter() - fetch_started
@@ -870,7 +896,7 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
             label_counts[0] += n - int(y.sum())
             loss_sum += batch_loss_sum
             last_effective_loss = batch_loss_sum / n
-            last_candidate_key = _candidate_cursor_key(metadata[-1])
+            last_candidate_key = _candidate_cursor_key(cursor)
             update += 1
             schedule_index = update
             updates_this_run += 1

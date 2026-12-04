@@ -33,6 +33,17 @@ class MaskedAttention(tf.keras.layers.Layer):
                                       * tf.expand_dims(weights, -1), axis=-2), values.dtype)
         return pooled, weights
 
+    def pool_packed(self, values, rows, count):
+        """Attention over actual tokens grouped by news row."""
+        scores = tf.cast(tf.squeeze(self.score(self.proj(values)), axis=-1), tf.float32)
+        maxima = tf.math.unsorted_segment_max(tf.stop_gradient(scores), rows, count)
+        weights = tf.exp(scores - tf.gather(maxima, rows))
+        totals = tf.math.unsorted_segment_sum(weights, rows, count)
+        weights = tf.math.divide_no_nan(weights, tf.gather(totals, rows))
+        weighted = tf.cast(values, tf.float32) * weights[:, None]
+        pooled = tf.math.unsorted_segment_sum(weighted, rows, count)
+        return tf.cast(pooled, values.dtype), totals != 0
+
 
 class DinAttention(tf.keras.layers.Layer):
     """DIN local activation: concat(q,k,q-k,q*k), sigmoid hidden, softmax."""
@@ -165,9 +176,17 @@ class TitleAbstractMetadataEncoder(tf.keras.Model):
         flat = tf.reshape(ids, [-1, l])
         vec = self._text(flat, name)
         vec = tf.reshape(vec, [b, t, ENCODER_CONFIG.embedding_dim])
-        self.last_queries["his_" + name] = query
         return self.text_din[name](query, vec, mask)
 
+    def _packed_text(self, f, name):
+        values = self.word_emb(f["text_" + name + "_word_ids"])
+        rows = f["text_" + name + "_word_rows"]
+        news, present = self.text_pool[name].pool_packed(values, rows, tf.shape(f["text_news"])[0])
+        current = tf.gather(news, f["cur_text_rows"])
+        history_rows = f["his_text_rows"]
+        history = self.text_din[name](
+            current, tf.gather(news, history_rows), tf.gather(present, history_rows))
+        return current, history
     def _entity_history(self, ids, types, query, branch):
         vec = self._entity_vectors(ids, types)
         self.last_queries[branch] = query
@@ -208,14 +227,18 @@ class TitleAbstractMetadataEncoder(tf.keras.Model):
         if not self._has_pretrained_words and not self.initialized_test_only:
             raise ValueError("15-field forward requires a verified word_matrix; pass initialized_test_only=True only for synthetic smoke fixtures")
         structured = self.call_structured(f)
-        cur_title = self._text(f["cur_title_tokens"], "title")
-        his_title = self._text_history(f["his_title_tokens"],
-                    tf.reduce_any(tf.not_equal(f["his_title_tokens"], ENCODER_CONFIG.pad_id), axis=-1),
-                    "title", cur_title)
-        cur_abstract = self._text(f["cur_abstract_tokens"], "abstract")
-        his_abstract = self._text_history(f["his_abstract_tokens"],
-                    tf.reduce_any(tf.not_equal(f["his_abstract_tokens"], ENCODER_CONFIG.pad_id), axis=-1),
-                    "abstract", cur_abstract)
+        if "text_news" in f:
+            cur_title, his_title = self._packed_text(f, "title")
+            cur_abstract, his_abstract = self._packed_text(f, "abstract")
+        else:
+            cur_title = self._text(f["cur_title_tokens"], "title")
+            his_title = self._text_history(f["his_title_tokens"],
+                        tf.reduce_any(tf.not_equal(f["his_title_tokens"], ENCODER_CONFIG.pad_id), axis=-1),
+                        "title", cur_title)
+            cur_abstract = self._text(f["cur_abstract_tokens"], "abstract")
+            his_abstract = self._text_history(f["his_abstract_tokens"],
+                        tf.reduce_any(tf.not_equal(f["his_abstract_tokens"], ENCODER_CONFIG.pad_id), axis=-1),
+                        "abstract", cur_abstract)
         outputs = [structured[k] for k in self.FIELD_ORDER[:11]]
         outputs += [cur_title, his_title, cur_abstract, his_abstract]
         result = dict(zip(self.FIELD_ORDER, outputs))

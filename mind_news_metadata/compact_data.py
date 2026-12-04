@@ -42,6 +42,17 @@ def _pad_news_tokens(spans, tokens, dids):
     return padded[inverse.reshape(dids.shape)]
 
 
+def _pack_news_tokens(spans, tokens, news):
+    starts, stops = spans[news].T
+    lengths = stops - starts
+    offsets = np.cumsum(lengths) - lengths
+    indices = np.arange(int(lengths.sum())) + np.repeat(starts - offsets, lengths)
+    words = tokens[indices]
+    rows = np.repeat(np.arange(len(news), dtype=np.int32), lengths)
+    present = words != PAD_ID
+    return words[present], rows[present]
+
+
 def _merge_news_entities(spans, pairs, dids):
     """Flatten each row's entity/type pairs in news order, then pad the batch."""
     starts, stops = np.moveaxis(spans[dids], -1, 0)
@@ -272,7 +283,23 @@ class CompactNewsBatchStore:
             })
         return result
 
-    def batch_selection(self, split, candidate_indices, impression_indices, *, include_metadata=True):
+    def history_lengths(self, split, impression_indices):
+        offsets = self._split(split)["history_offsets"]
+        return offsets[impression_indices + 1] - offsets[impression_indices]
+
+    def candidate_cursor(self, split, candidate_index, impression_index):
+        """Get the checkpoint key without building training features."""
+        data = self._split(split)
+        return {
+            "candidate_id": int(data["meta"]["candidate_base"]) + int(candidate_index),
+            "impression_id": self._decode_impression(data, impression_index),
+            "position": int(candidate_index - data["candidate_offsets"][impression_index]),
+            "line_no": int(impression_index) + 1,
+            "split": split,
+        }
+
+    def batch_selection(self, split, candidate_indices, impression_indices, *,
+                        include_metadata=True, packed_text=False):
         """Materialize sequence tensors padded only over the selected candidates."""
         if not len(candidate_indices):
             return None, None, None
@@ -313,12 +340,25 @@ class CompactNewsBatchStore:
             f[target] = values[inverse]
         current_dids = np.where(valid, safe, PAD_ID)
         history_dids = np.where(present, safe_history, PAD_ID)
+        if packed_text:
+            # Include row zero for missing news and padded history slots.
+            news, text_rows = np.unique(
+                np.concatenate((current_dids, history_dids.ravel(), [PAD_ID])),
+                return_inverse=True)
+            f["text_news"] = news.astype(np.int32)
+            f["cur_text_rows"] = text_rows[:count].astype(np.int32)
+            f["his_text_rows"] = text_rows[count:-1].reshape(history_dids.shape)[inverse].astype(np.int32)
         for branch in ("title", "abstract"):
             spans, tokens = self.text[branch]
-            f["cur_" + branch + "_tokens"] = _pad_news_tokens(
-                spans, tokens, current_dids)
-            f["his_" + branch + "_tokens"] = _pad_news_tokens(
-                spans, tokens, history_dids)[inverse]
+            if packed_text:
+                words, rows = _pack_news_tokens(spans, tokens, news)
+                f["text_" + branch + "_word_ids"] = words
+                f["text_" + branch + "_word_rows"] = rows
+            else:
+                f["cur_" + branch + "_tokens"] = _pad_news_tokens(
+                    spans, tokens, current_dids)
+                f["his_" + branch + "_tokens"] = _pad_news_tokens(
+                    spans, tokens, history_dids)[inverse]
             spans, pairs = self.entities[branch]
             current = _merge_news_entities(spans, pairs, current_dids[:, None])
             merged = _merge_news_entities(spans, pairs, history_dids)[inverse]

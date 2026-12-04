@@ -107,6 +107,7 @@ class DistributedTrainer:
         accumulated = None
         for start in range(0, len(microbatches), self.replicas):
             group = microbatches[start:start + self.replicas]
+            packed = "text_news" in group[0]
 
             def distribute(context):
                 replica = int(context.replica_id_in_sync_group)
@@ -119,8 +120,15 @@ class DistributedTrainer:
                     else:
                         # Keep all replicas in the last collective. A single
                         # zero-weight row has no effect on the update.
-                        features = {key: np.zeros_like(value[:1])
-                                    for key, value in group[0].items()}
+                        if packed:
+                            features = {
+                                key: value[:0] if key.startswith("text_") and key != "text_news"
+                                else np.zeros((1,) * value.ndim, dtype=value.dtype)
+                                for key, value in group[0].items()
+                            }
+                        else:
+                            features = {key: np.zeros_like(value[:1])
+                                        for key, value in group[0].items()}
                         local_labels = np.zeros(1, dtype=np.float32)
                         weight = 0.0
                     return ({key: tf.convert_to_tensor(value, tf.int32)
@@ -153,7 +161,8 @@ class DistributedTrainer:
             raise ValueError("microbatches do not match the effective batch length")
         for start, features in enumerate(microbatches):
             expected = min(self.batch_size, count - start * self.batch_size)
-            if any(len(value) != expected for value in features.values()):
+            if any(len(value) != expected for key, value in features.items()
+                   if not key.startswith("text_")):
                 raise ValueError("microbatch feature rows do not match the labels")
         normalizer = tf.constant(float(count))
         for _ in range(32):

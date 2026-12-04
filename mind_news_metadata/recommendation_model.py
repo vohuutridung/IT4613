@@ -14,6 +14,7 @@ from mind_config import ENCODER_CONFIG, TRAINING_CONFIG
 # at module scope and expose it on the layer as the public contract.
 _FIELD_COUNT = len(ENCODER_CONFIG.field_order)
 _FIELD_PAIRS = tuple((i, j) for i in range(_FIELD_COUNT) for j in range(i + 1, _FIELD_COUNT))
+_FLAT_PAIR_INDICES = tuple(i * _FIELD_COUNT + j for i, j in _FIELD_PAIRS)
 
 
 class FieldInteraction(tf.keras.layers.Layer):
@@ -25,10 +26,9 @@ class FieldInteraction(tf.keras.layers.Layer):
     def call(self, fields):
         stacked = tf.cast(tf.stack(fields, axis=1), tf.float32)  # [B, 15, 100]
         flat = tf.reshape(stacked, [tf.shape(stacked)[0], self.FIELD_COUNT * self.WIDTH])
-        dots = tf.stack([
-            tf.reduce_sum(stacked[:, i, :] * stacked[:, j, :], axis=-1)
-            for i, j in self.PAIRS
-        ], axis=1)
+        gram = tf.matmul(stacked, stacked, transpose_b=True)
+        dots = tf.gather(tf.reshape(gram, [-1, self.FIELD_COUNT ** 2]),
+                         _FLAT_PAIR_INDICES, axis=1)
         return tf.concat([flat, dots], axis=1), stacked, dots
 
 

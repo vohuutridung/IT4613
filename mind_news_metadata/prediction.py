@@ -37,6 +37,25 @@ _PRE_MICROBATCH_PADDING = {
         "6078cf8ee2341cfdb21dc3b686a5c625a4b21c172e57a5b9b6170e384e1ae58e",
     "mind_news_metadata/prediction.py":
         "1ba999047d89ab81f584482143503682b3df617ff1ca3f9111b7b8bc9e143eef",
+    "mind_news_metadata/field_encoder.py":
+        "38564e207fcde301a18978b894afd057e83ed7e04767b33ad07030d9a9b7dd15",
+    "mind_news_metadata/recommendation_model.py":
+        "22219a5f831ec2631009349fa4061bc41fbd577c6adfc14c2efccdbf3985544b",
+}
+_PRE_PACKED_TEXT = {
+    "mind_news_metadata/compact_data.py":
+        "23a0aba546840388c48c092e39cf10c63a2c08a12195179a885d73c3f4dafd1b",
+    "mind_news_metadata/training_runtime.py":
+        "95b08ce057a9f4496a12f48ab37d1c9218b8bd171a5d17a4e9f3e533b88da8c7",
+    "mind_news_metadata/distributed_training.py":
+        "1a76ca04a866d3be0b209ab175f4dd0a06f852ce27d573d2b500de9e7d4c0e88",
+    "mind_news_metadata/full_pipeline.py":
+        "701520ee6d172778f531406193cf2a6209f853198deac2252d162c324b7cf865",
+    "mind_news_metadata/prediction.py":
+        "79dd50a4acd0fc97aa9bdc052693a58213e3a86a71bc33a11c8db5687eeaa652",
+    "mind_news_metadata/field_encoder.py": _PRE_MICROBATCH_PADDING["mind_news_metadata/field_encoder.py"],
+    "mind_news_metadata/recommendation_model.py":
+        _PRE_MICROBATCH_PADDING["mind_news_metadata/recommendation_model.py"],
 }
 
 
@@ -54,14 +73,15 @@ def validate_inference_implementation(saved, current):
             compatible[pipeline] = current.get(pipeline)
         if compatible == current:
             return
-    if isinstance(saved, dict) and all(
-            saved.get(path) == old_hash for path, old_hash in _PRE_MICROBATCH_PADDING.items()):
-        # The padding change only alters training batch assembly. Preserve
-        # prediction from checkpoints created with the previous v3 runtime.
-        compatible = dict(saved)
-        compatible.update({path: current.get(path) for path in _PRE_MICROBATCH_PADDING})
-        if compatible == current:
-            return
+    if isinstance(saved, dict):
+        # These v3 revisions share the same inference fields and weight
+        # layout. The current dot-product kernel can round differently.
+        for previous in (_PRE_MICROBATCH_PADDING, _PRE_PACKED_TEXT):
+            if all(saved.get(path) == old_hash for path, old_hash in previous.items()):
+                compatible = dict(saved)
+                compatible.update({path: current.get(path) for path in previous})
+                if compatible == current:
+                    return
     raise ValueError("checkpoint source code fingerprint differs from current implementation")
 
 

@@ -52,19 +52,19 @@ class DistributedTrainingTest(unittest.TestCase):
     def test_inference_accepts_only_the_known_execution_migration(self):
         from mind_news_metadata.prediction import (
             _LEGACY_PREDICTION_SHA256, _GRAPH_PREDICTION_SHA256,
-            _PRE_PARALLEL_PIPELINE_SHA256, _PRE_MICROBATCH_PADDING,
+            _PRE_PARALLEL_PIPELINE_SHA256, _PRE_MICROBATCH_PADDING, _PRE_PACKED_TEXT,
             validate_inference_implementation)
         path = "mind_news_metadata/prediction.py"
         saved = {path: _LEGACY_PREDICTION_SHA256, "model.py": "original"}
         current = {path: "updated", "model.py": "original"}
         validate_inference_implementation(saved, current)
         validate_inference_implementation(current, current)
-        old_v3 = {**_PRE_MICROBATCH_PADDING, "model.py": "original"}
-        current_v3 = dict.fromkeys(_PRE_MICROBATCH_PADDING, "current")
-        current_v3["model.py"] = "original"
-        validate_inference_implementation(old_v3, current_v3)
-        with self.assertRaisesRegex(ValueError, "fingerprint"):
-            validate_inference_implementation(old_v3, {**current_v3, "model.py": "changed"})
+        for previous in (_PRE_MICROBATCH_PADDING, _PRE_PACKED_TEXT):
+            old_v3 = {**previous, "model.py": "original"}
+            current_v3 = {**dict.fromkeys(previous, "current"), "model.py": "original"}
+            validate_inference_implementation(old_v3, current_v3)
+            with self.assertRaisesRegex(ValueError, "fingerprint"):
+                validate_inference_implementation(old_v3, {**current_v3, "model.py": "changed"})
         pipeline = "mind_news_metadata/full_pipeline.py"
         for prediction_hash in (_LEGACY_PREDICTION_SHA256, _GRAPH_PREDICTION_SHA256):
             validate_inference_implementation(
@@ -224,7 +224,9 @@ class DistributedTrainingTest(unittest.TestCase):
         from test_kaggle_workflow import CompactStoreTest
         from mind_news_metadata.compact_data import CompactNewsBatchStore
         from mind_news_metadata.field_encoder import TitleAbstractMetadataEncoder
-        from mind_news_metadata.full_pipeline import iter_train_batches
+        from mind_news_metadata.full_pipeline import (
+            _candidate_cursor_key, iter_compact_training_updates, iter_train_batches,
+        )
         from mind_news_metadata.recommendation_model import NoBodyRecommendationModel
         with tempfile.TemporaryDirectory() as folder:
             store = CompactNewsBatchStore(CompactStoreTest()._fixture(Path(folder)))
@@ -241,12 +243,50 @@ class DistributedTrainingTest(unittest.TestCase):
             trainer = DistributedTrainer(strategy, model, optimizer, 4, 1)
             partition = next(p for p in range(5) if store.count_selected_partition(
                 store.impression_ids("train"), p, 42)[:2] == (2, 1))
-            batches, labels, _ = zip(*iter_train_batches(
-                store, partition, seed=42, impression_group=1, microbatch_size=1))
-            self.assertCountEqual([batch["his_id"].shape[1] for batch in batches], [1, 1, 2])
-            y = np.concatenate([label["click"] for label in labels])
+            canonical = list(iter_train_batches(store, partition, seed=42))
+            ((batches, y, cursor),) = iter_compact_training_updates(store, partition, 42, 4, 1)
+            self.assertEqual([batch["his_id"].shape[1] for batch in batches], [1, 1, 2])
+            self.assertEqual(_candidate_cursor_key(cursor), _candidate_cursor_key(canonical[-1][2][-1]))
+            with patch.object(store, "batch_selection", side_effect=AssertionError("replay built features")):
+                self.assertEqual(list(iter_compact_training_updates(
+                    store, partition, 42, 4, 1, replay=3, saved_last_key=_candidate_cursor_key(cursor))), [])
             self.assertTrue(np.isfinite(trainer.train_microbatches(batches, y)))
             self.assertEqual(int(optimizer.iterations.numpy()), 1)
+
+    def test_packed_text_matches_dense_forward_and_gradients(self):
+        from test_kaggle_workflow import CompactStoreTest
+        from mind_news_metadata.compact_data import CompactNewsBatchStore
+        from mind_news_metadata.field_encoder import TitleAbstractMetadataEncoder
+        from mind_news_metadata.recommendation_model import FieldInteraction, NoBodyRecommendationModel
+        with tempfile.TemporaryDirectory() as folder:
+            prepared = CompactStoreTest()._fixture(Path(folder))
+            news = prepared / "compact/news"
+            np.save(news / "title_spans.npy", np.asarray([[0, 0], [0, 0], [0, 3], [3, 5], [5, 5]]))
+            np.asarray([12, 13, 0, 13, 14], dtype="<i4").tofile(news / "title.i32")
+            store = CompactNewsBatchStore(prepared)
+            selection = store.select_candidates("train", limit=3)
+            dense = store.batch_selection("train", *selection)[0]
+            packed = store.batch_selection("train", *selection, packed_text=True)[0]
+            encoder = TitleAbstractMetadataEncoder(store.vocab_sizes(),
+                initialized_test_only=True, initializer_seed=12)
+            model = NoBodyRecommendationModel(encoder)
+            with tf.GradientTape() as tape:
+                dense_result = model(dense)
+                dense_loss = tf.reduce_sum(dense_result["logits"])
+            dense_grad = tape.gradient(dense_loss, encoder.word_emb.trainable_variables[0])
+            with tf.GradientTape() as tape:
+                packed_result = model(packed)
+                packed_loss = tf.reduce_sum(packed_result["logits"])
+            packed_grad = tape.gradient(packed_loss, encoder.word_emb.trainable_variables[0])
+            np.testing.assert_allclose(packed_result["stacked_fields"], dense_result["stacked_fields"],
+                                       rtol=2e-5, atol=2e-6)
+            np.testing.assert_allclose(packed_result["logits"], dense_result["logits"], rtol=2e-5, atol=2e-6)
+            np.testing.assert_allclose(tf.convert_to_tensor(packed_grad), tf.convert_to_tensor(dense_grad),
+                                       rtol=2e-5, atol=2e-6)
+            fields = dense_result["stacked_fields"].numpy()
+            expected = np.stack([(fields[:, i] * fields[:, j]).sum(axis=1)
+                                 for i, j in FieldInteraction.PAIRS], axis=1)
+            np.testing.assert_allclose(dense_result["pairwise_dots"], expected, rtol=2e-5, atol=2e-6)
 
     def test_overflow_retries_without_advancing_adam(self):
         _, optimizer, trainer = self.build(precision="mixed_float16")
