@@ -9,7 +9,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from mind_news_metadata.training_runtime import batch_layout, effective_batches, prefetch_batches
+from mind_news_metadata.training_runtime import (batch_layout, effective_batches,
+                                                 microbatch_selections, prefetch_batches)
 
 
 class TrainingRuntimeTest(unittest.TestCase):
@@ -45,6 +46,17 @@ class TrainingRuntimeTest(unittest.TestCase):
         np.testing.assert_array_equal(first["text"][0], [[2] * 5, [2] * 5, [0] * 5])
         np.testing.assert_array_equal(first["text"][1], [[3, 3, 0, 0, 0]] * 3)
         np.testing.assert_array_equal(tail["text"], np.full((1, 3, 2), 3))
+
+    def test_candidate_microbatches_cross_impression_group_boundaries(self):
+        selections = [
+            (np.arange(start, stop), np.full(stop - start, impression))
+            for start, stop, impression in [(0, 3, 5), (3, 3, 8), (3, 9, 2)]
+        ]
+        batches = list(microbatch_selections(selections, 4))
+        self.assertEqual([list(candidates) for candidates, _ in batches],
+                         [[0, 1, 2, 3], [4, 5, 6, 7], [8]])
+        self.assertEqual([list(impressions) for _, impressions in batches],
+                         [[5, 5, 5, 2], [2, 2, 2, 2], [2]])
 
     def test_prefetch_propagates_producer_error(self):
         def source():

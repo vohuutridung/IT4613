@@ -26,6 +26,18 @@ from .submission_format import format_impression_line, write_submission_zip
 _LEGACY_PREDICTION_SHA256 = "b6c74236027f9afdec8675926a22035cc589400b88cc6d885669d7fe6a5b836e"
 _GRAPH_PREDICTION_SHA256 = "22ec58646aae4891bcce7ac2d613b5b90df2a7d48592789c4e8c6053225e67db"
 _PRE_PARALLEL_PIPELINE_SHA256 = "ea9f2d613dee0975e0fcb21a7760c94a985457fcc2cedb3231eeedb1f6e12172"
+_PRE_MICROBATCH_PADDING = {
+    "mind_news_metadata/compact_data.py":
+        "e733d3019eb269f36f34f1134f184d7b1a434441c7f167cc081024f985baef82",
+    "mind_news_metadata/training_runtime.py":
+        "bec6c19464715410093fc074348fec30f14fcbef2a29eb2333d414a0a7e7fb79",
+    "mind_news_metadata/distributed_training.py":
+        "64c7d5b3c74d89787283b2684648c80e81dc9c6487f3b41f37b88ada16fe8d08",
+    "mind_news_metadata/full_pipeline.py":
+        "6078cf8ee2341cfdb21dc3b686a5c625a4b21c172e57a5b9b6170e384e1ae58e",
+    "mind_news_metadata/prediction.py":
+        "1ba999047d89ab81f584482143503682b3df617ff1ca3f9111b7b8bc9e143eef",
+}
 
 
 def validate_inference_implementation(saved, current):
@@ -40,6 +52,14 @@ def validate_inference_implementation(saved, current):
         # This known pipeline revision differs only in the prediction CLI.
         if saved.get(pipeline) == _PRE_PARALLEL_PIPELINE_SHA256:
             compatible[pipeline] = current.get(pipeline)
+        if compatible == current:
+            return
+    if isinstance(saved, dict) and all(
+            saved.get(path) == old_hash for path, old_hash in _PRE_MICROBATCH_PADDING.items()):
+        # The padding change only alters training batch assembly. Preserve
+        # prediction from checkpoints created with the previous v3 runtime.
+        compatible = dict(saved)
+        compatible.update({path: current.get(path) for path in _PRE_MICROBATCH_PADDING})
         if compatible == current:
             return
     raise ValueError("checkpoint source code fingerprint differs from current implementation")

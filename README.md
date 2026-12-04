@@ -227,7 +227,7 @@ Tham số chính:
 - `--precision`: `mixed_float16` (mặc định) hoặc `float32`.
 - `--prefetch-batches`: số batch CPU chuẩn bị trước, mặc định `2`; `0` để tắt.
 - `--checkpoint-every`: lưu checkpoint mỗi N optimizer updates, mặc định `250`.
-- `--train-step-xla` / `--no-train-step-xla`: thử XLA cho forward/backward và accumulation; mặc định tắt.
+- `--train-step-xla` / `--no-train-step-xla`: thử XLA cho forward/backward của từng microbatch, mặc định tắt.
 - `--seed`: random seed.
 - `--max-updates`: giới hạn update **và thay đổi LR horizon** để chạy thử.
 - `--max-impressions`: giới hạn số impressions train trước khi lấy candidates theo partition. Dùng cùng `--max-updates 5` để smoke test nhanh, gồm cả bước đếm partition. Số impressions khác số candidate examples.
@@ -284,7 +284,8 @@ Training:
 - Effective batch phải chia hết cho `batch-size × replicas`.
 - Mixed precision FP16, FP32 loss/attention normalization/gradient accumulation và dynamic loss scaling.
 - Ordered CPU prefetch `2` batches; vectorized memmap feature/history gathering.
-- Graph loop tích lũy gradient trên từng GPU; sparse embedding gradients được gộp theo index trước khi đồng bộ ở optimizer update.
+- Bundle v3 tập hợp candidate theo microbatch trước khi pad độ dài lịch sử, token và entity. Mỗi GPU chỉ nhận input của microbatch đang chạy.
+- Tích lũy gradient trên từng GPU và gộp sparse embedding gradient theo index sau mỗi microbatch. Các GPU đồng bộ gradient khi cập nhật Adam.
 - Batch cuối được padding với trọng số loss bằng 0 và chuẩn hóa theo số candidates thực tế.
 - Negative partitions: `5`.
 - Default partition: `0`.
@@ -312,7 +313,7 @@ Mỗi case dùng một run mới, cùng seed/partition và LR horizon của cả
 Kết quả nằm trong `benchmarks/benchmark_summary.json`; trường
 `steady_state_candidates_per_second` bỏ qua 5 updates đầu để loại thời gian trace/compile.
 Số đo này gồm chờ batch, train step và checkpoint định kỳ, không gồm khởi tạo/đếm
-partition hoặc checkpoint cuối phiên. Adam JIT mặc định tắt; flag XLA chỉ compile graph tính và tích lũy gradient.
+partition hoặc checkpoint cuối phiên. Adam JIT mặc định tắt. Flag XLA chỉ compile forward/backward của từng microbatch.
 Lỗi XLA được ghi rõ; không tự bật XLA cho train chính. Không có submission từ benchmark. Dùng work-root mới khi benchmark lại.
 
 CPU smoke test: thêm `--replicas 1 --precision float32 --allow-cpu`.

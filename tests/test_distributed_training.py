@@ -52,12 +52,19 @@ class DistributedTrainingTest(unittest.TestCase):
     def test_inference_accepts_only_the_known_execution_migration(self):
         from mind_news_metadata.prediction import (
             _LEGACY_PREDICTION_SHA256, _GRAPH_PREDICTION_SHA256,
-            _PRE_PARALLEL_PIPELINE_SHA256, validate_inference_implementation)
+            _PRE_PARALLEL_PIPELINE_SHA256, _PRE_MICROBATCH_PADDING,
+            validate_inference_implementation)
         path = "mind_news_metadata/prediction.py"
         saved = {path: _LEGACY_PREDICTION_SHA256, "model.py": "original"}
         current = {path: "updated", "model.py": "original"}
         validate_inference_implementation(saved, current)
         validate_inference_implementation(current, current)
+        old_v3 = {**_PRE_MICROBATCH_PADDING, "model.py": "original"}
+        current_v3 = dict.fromkeys(_PRE_MICROBATCH_PADDING, "current")
+        current_v3["model.py"] = "original"
+        validate_inference_implementation(old_v3, current_v3)
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            validate_inference_implementation(old_v3, {**current_v3, "model.py": "changed"})
         pipeline = "mind_news_metadata/full_pipeline.py"
         for prediction_hash in (_LEGACY_PREDICTION_SHA256, _GRAPH_PREDICTION_SHA256):
             validate_inference_implementation(
@@ -217,10 +224,11 @@ class DistributedTrainingTest(unittest.TestCase):
         from test_kaggle_workflow import CompactStoreTest
         from mind_news_metadata.compact_data import CompactNewsBatchStore
         from mind_news_metadata.field_encoder import TitleAbstractMetadataEncoder
+        from mind_news_metadata.full_pipeline import iter_train_batches
         from mind_news_metadata.recommendation_model import NoBodyRecommendationModel
         with tempfile.TemporaryDirectory() as folder:
             store = CompactNewsBatchStore(CompactStoreTest()._fixture(Path(folder)))
-            features, labels, _ = store.batch("train", limit=3)
+            features, _, _ = store.batch("train", limit=3)
             tf.keras.mixed_precision.set_global_policy("mixed_float16")
             strategy = tf.distribute.MirroredStrategy(devices=DEVICES)
             with strategy.scope():
@@ -231,7 +239,13 @@ class DistributedTrainingTest(unittest.TestCase):
                 optimizer = tf.keras.optimizers.Adam(0.001, jit_compile=False)
                 optimizer.build(model.trainable_variables)
             trainer = DistributedTrainer(strategy, model, optimizer, 4, 1)
-            self.assertTrue(np.isfinite(trainer.train_batch(features, labels["click"])))
+            partition = next(p for p in range(5) if store.count_selected_partition(
+                store.impression_ids("train"), p, 42)[:2] == (2, 1))
+            batches, labels, _ = zip(*iter_train_batches(
+                store, partition, seed=42, impression_group=1, microbatch_size=1))
+            self.assertCountEqual([batch["his_id"].shape[1] for batch in batches], [1, 1, 2])
+            y = np.concatenate([label["click"] for label in labels])
+            self.assertTrue(np.isfinite(trainer.train_microbatches(batches, y)))
             self.assertEqual(int(optimizer.iterations.numpy()), 1)
 
     def test_overflow_retries_without_advancing_adam(self):

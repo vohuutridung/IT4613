@@ -471,6 +471,7 @@ class CompactStoreTest(unittest.TestCase):
             np.testing.assert_array_equal(membership, [2, 3, 4])
 
     def test_full_text_history_and_entities_reach_all_compact_features(self):
+        from mind_news_metadata.training_runtime import effective_microbatches, microbatch_selections
         from mind_news_metadata.word_embedding import build_corpus_compact
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -529,6 +530,18 @@ class CompactStoreTest(unittest.TestCase):
             self.assertEqual(empty["his_abstract_tokens"].shape, (1, 1, 1))
             np.testing.assert_array_equal(empty["his_abstract_tokens"], 0)
             np.testing.assert_array_equal(empty["his_abstract_merge_entities"], [[0]])
+
+            selections = [store.select_candidates("train", impression_ids=[iid]) for iid in (1, 2)]
+            chunks = microbatch_selections(selections, 2)
+            batches = (store.batch_selection("train", candidates, impressions)
+                       for candidates, impressions in chunks)
+            ((microbatches, labels, metadata),) = effective_microbatches(batches, 4)
+            self.assertEqual([batch["his_abstract_tokens"].shape for batch in microbatches],
+                             [(2, 1, 1), (1, 202, 56)])
+            self.assertEqual([batch["his_abstract_merge_entities"].shape for batch in microbatches],
+                             [(2, 1), (1, 234)])
+            self.assertEqual([row["candidate_id"] for row in metadata], [1, 2, 3])
+            np.testing.assert_array_equal(labels, [1, 0, 1])
 
             words = prepared / "vocab/word.tsv"
             words.write_text("0\t[PAD]\n" + "".join(f"{i}\tw{i}\n" for i in range(1, 20)))

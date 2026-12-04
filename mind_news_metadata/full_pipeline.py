@@ -15,10 +15,12 @@ import tensorflow as tf
 from tqdm.auto import tqdm
 
 from .batch_data import connect_readonly, make_batch_store
+from .compact_data import CompactNewsBatchStore
 from .field_encoder import (TitleAbstractMetadataEncoder, load_glove_artifact,
                             load_pretrained_matrix, sha256_file)
 from .recommendation_model import NoBodyRecommendationModel, pointwise_bce_sum
-from .training_runtime import batch_layout, effective_batches, prefetch_batches
+from .training_runtime import (batch_layout, effective_batches, effective_microbatches,
+                               microbatch_selections, prefetch_batches)
 from .distributed_training import DistributedTrainer, make_strategy
 from .recommendation_protocol import (aggregate_impression_metrics,
                                       learning_rate_at, partition_for_impression)
@@ -414,17 +416,25 @@ def _candidate_mask(features, metadata, profile, train_dids=None,
 
 def iter_train_batches(store, partition, seed=TRAINING_CONFIG["partition_base_seed"],
                        impression_group=EXECUTION_CONFIG.training_impression_group_size,
-                       max_impressions=None):
+                       max_impressions=None, microbatch_size=None):
     """Yield sampled arrays in deterministic shuffled-impression order."""
     ids = store.impression_ids("train")
     rng = np.random.RandomState(seed)
     order = ids[rng.permutation(len(ids))]
     if max_impressions is not None:
         order = order[:int(max_impressions)]
-    for start in range(0, len(order), int(impression_group)):
-        f, y, metadata = store.batch(
-            "train", impression_ids=order[start:start + int(impression_group)],
-            partition=partition, partition_seed=seed, include_metadata=True)
+    groups = (order[start:start + impression_group]
+              for start in range(0, len(order), impression_group))
+    if microbatch_size is None:
+        batches = (store.batch("train", impression_ids=group, partition=partition,
+                               partition_seed=seed) for group in groups)
+    else:
+        selections = (store.select_candidates("train", impression_ids=group,
+                                              partition=partition, partition_seed=seed)
+                      for group in groups)
+        batches = (store.batch_selection("train", candidates, impressions)
+                   for candidates, impressions in microbatch_selections(selections, microbatch_size))
+    for f, y, metadata in batches:
         if f is None:
             if y is not None or metadata is not None:
                 raise ValueError("empty training batch returned inconsistent labels/metadata")
@@ -787,13 +797,16 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
                "benchmark_warmup_updates": 5, "steady_state_updates": 0,
                "steady_state_candidates": 0, "steady_state_seconds": 0.0}
 
+    compact_batches = isinstance(store, CompactNewsBatchStore)
+
     def remaining_groups():
         replay = sampling_cursor if resume else 0
         replay_key = None
         if update >= total_updates and not replay:
             return
         for features, labels, metadata in iter_train_batches(
-                store, partition, seed, max_impressions=max_impressions):
+                store, partition, seed, max_impressions=max_impressions,
+                microbatch_size=microbatch if compact_batches else None):
             if replay:
                 skipped = min(replay, len(metadata))
                 replay_key = _candidate_cursor_key(metadata[skipped - 1])
@@ -815,7 +828,13 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
     # SQLite's legacy reader is thread-affine. The production compact reader
     # uses read-only memmaps and can run on the prefetch producer thread.
     active_prefetch = prefetch if hasattr(store, "compact") else 0
-    batches = prefetch_batches(effective_batches(remaining_groups(), effective_batch), active_prefetch)
+    if compact_batches:
+        updates = effective_microbatches(remaining_groups(), effective_batch // microbatch)
+        train_update = trainer.train_microbatches
+    else:
+        updates = effective_batches(remaining_groups(), effective_batch)
+        train_update = trainer.train_batch
+    batches = prefetch_batches(updates, active_prefetch)
     start_time = time.time()
     print(json.dumps({"training_layout": layout, "precision": precision,
                       "train_step_xla": bool(train_step_xla), "prefetch_batches": active_prefetch,
@@ -838,7 +857,7 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
                                   warmup_fraction=TRAINING_CONFIG["warmup_fraction"])
             optimizer.learning_rate.assign(lr)
             step_started = time.perf_counter()
-            batch_loss_sum = trainer.train_batch(features, y)
+            batch_loss_sum = train_update(features, y)
             step_elapsed = time.perf_counter() - step_started
             profile["train_step_seconds"] += step_elapsed
             if profile["first_train_step_seconds"] is None:

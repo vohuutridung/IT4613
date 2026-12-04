@@ -224,11 +224,9 @@ class CompactNewsBatchStore:
             offsets, candidate_indices, side="right") - 1
         return candidate_indices, impression_indices.astype(np.int64)
 
-    def batch(self, split, limit=EXECUTION_CONFIG.default_candidate_batch_size,
-              offset=0, after_key=None, impression_ids=None, partition=None,
-              partition_seed=TRAINING_CONFIG["partition_base_seed"],
-              profile_timings=None, include_metadata=True):
-        started = time.perf_counter()
+    def select_candidates(self, split, limit=EXECUTION_CONFIG.default_candidate_batch_size,
+                          offset=0, after_key=None, impression_ids=None, partition=None,
+                          partition_seed=TRAINING_CONFIG["partition_base_seed"]):
         data = self._split(split)
         candidate_indices, impression_indices = self._candidate_selection(
             split, limit, offset, after_key, impression_ids)
@@ -255,9 +253,31 @@ class CompactNewsBatchStore:
                 cursor = end
             candidate_indices = candidate_indices[keep_all]
             impression_indices = impression_indices[keep_all]
+        return candidate_indices, impression_indices
+
+    def batch(self, split, limit=EXECUTION_CONFIG.default_candidate_batch_size,
+              offset=0, after_key=None, impression_ids=None, partition=None,
+              partition_seed=TRAINING_CONFIG["partition_base_seed"],
+              profile_timings=None, include_metadata=True):
+        started = time.perf_counter()
+        selection = self.select_candidates(
+            split, limit, offset, after_key, impression_ids, partition, partition_seed)
+        result = self.batch_selection(split, *selection, include_metadata=include_metadata)
+        if profile_timings is not None and len(selection[0]):
+            profile_timings.update({
+                "storage_format": "compact_memmap",
+                "candidate_rows_selected": len(selection[0]),
+                "impressions_selected": len(np.unique(selection[1])),
+                "total_seconds": time.perf_counter() - started,
+            })
+        return result
+
+    def batch_selection(self, split, candidate_indices, impression_indices, *, include_metadata=True):
+        """Materialize sequence tensors padded only over the selected candidates."""
         if not len(candidate_indices):
             return None, None, None
 
+        data = self._split(split)
         count = len(candidate_indices)
         dids = np.asarray(data["candidate_did"][candidate_indices], dtype=np.int32)
         raw_uids = np.asarray(data["uid"][impression_indices], dtype=np.int32)
@@ -322,11 +342,4 @@ class CompactNewsBatchStore:
                 "split": split, "news_id": self.did_tokens[int(dids[i])] if valid[i] else None,
                 "uid_vocab_id": int(raw_uids[i]), "uid_embedding_id": int(f["uid"][i]),
             } for i in range(count)]
-        if profile_timings is not None:
-            profile_timings.update({
-                "storage_format": "compact_memmap",
-                "candidate_rows_selected": count,
-                "impressions_selected": len(unique),
-                "total_seconds": time.perf_counter() - started,
-            })
         return f, {"click": labels, "labeled": labeled}, metadata

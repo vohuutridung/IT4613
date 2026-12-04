@@ -1,7 +1,7 @@
-"""Graph accumulation with sparse embeddings and one distributed Adam update.
+"""Microbatch accumulation with sparse embeddings and one distributed Adam update.
 
-Each replica processes its share of an effective batch sequentially in a graph.
-Sparse gradients stay sparse; communication happens only after accumulation.
+Each replica receives one microbatch at a time. Sparse gradients are coalesced
+locally at every step; gradient communication happens at the optimizer update.
 Loss scaling retries the same batch on overflow, without advancing Adam or the
 sampling/LR cursors. All state needed to resume is checkpointed.
 """
@@ -40,13 +40,14 @@ class DistributedTrainer:
         self.layout = batch_layout(effective_batch, batch_size, strategy.num_replicas_in_sync)
         self.variables = tuple(model.trainable_variables)
         self.batch_size, self.effective_batch = batch_size, effective_batch
-        self.steps = self.layout["gradient_accumulation_steps"]
+        self.replicas = strategy.num_replicas_in_sync
         self.mixed = precision == "mixed_float16"
         self.loss_scale = LossScaleState(self.mixed)
         self.overflow_retries = 0
-        self.replica_gradients = tf.function(self._replica_gradients,
-                                            jit_compile=xla, reduce_retracing=True)
-        self.compute = tf.function(self._compute, reduce_retracing=True)
+        self.micro_gradients = (tf.function(self._micro_gradients, jit_compile=True,
+                                           reduce_retracing=True) if xla else self._micro_gradients)
+        self.accumulate = tf.function(self._accumulate, reduce_retracing=True)
+        self.finish = tf.function(self._finish, reduce_retracing=True)
         self.apply = tf.function(self._apply, reduce_retracing=True)
 
     def _micro_gradients(self, features, labels, weights, normalizer, scale):
@@ -60,62 +61,76 @@ class DistributedTrainer:
             raise ValueError("trainable variable has no gradient")
         return loss, grads
 
-    def _replica_gradients(self, features, labels, weights, normalizer, scale):
-        def micro(index):
-            start, stop = index * self.batch_size, (index + 1) * self.batch_size
-            return self._micro_gradients(
-                {k: v[start:stop] for k, v in features.items()},
-                labels[start:stop], weights[start:stop], normalizer, scale)
-
-        loss, first = micro(tf.constant(0))
-        sparse = tuple(isinstance(g, tf.IndexedSlices) for g in first)
-        state = []
-        for is_sparse, grad in zip(sparse, first):
-            if is_sparse:
-                state.append((
-                    tf.TensorArray(tf.float32, size=self.steps, infer_shape=False).write(
-                        0, tf.cast(grad.values, tf.float32)),
-                    tf.TensorArray(grad.indices.dtype, size=self.steps, infer_shape=False).write(
-                        0, grad.indices)))
-            else:
-                state.append(tf.cast(grad, tf.float32))
-
-        def body(index, total_loss, accumulated):
-            part_loss, grads = micro(index)
-            result = []
-            for is_sparse, prior, grad in zip(sparse, accumulated, grads):
-                if is_sparse:
-                    result.append((prior[0].write(index, tf.cast(grad.values, tf.float32)),
-                                   prior[1].write(index, grad.indices)))
-                else:
-                    result.append(prior + tf.cast(grad, tf.float32))
-            return index + 1, total_loss + part_loss, tuple(result)
-
-        _, loss, state = tf.while_loop(
-            lambda index, *_: index < self.steps, body,
-            (tf.constant(1), loss, tuple(state)), parallel_iterations=1)
-        grads, checks = [], []
-        for is_sparse, value, original in zip(sparse, state, first):
-            if is_sparse:
-                values, indices = value[0].concat() / scale, value[1].concat()
-                # Coalesce locally before synchronization, without a dense
-                # vocabulary-sized gradient buffer.
+    def _replica_accumulate(self, features, labels, weight, normalizer, scale, previous):
+        loss, grads = self.micro_gradients(features, labels, weight, normalizer, scale)
+        prior_loss, prior_grads = previous if previous is not None else (0.0, (None,) * len(grads))
+        merged = []
+        for grad, prior in zip(grads, prior_grads):
+            if isinstance(grad, tf.IndexedSlices):
+                values, indices = tf.cast(grad.values, tf.float32), grad.indices
+                if prior is not None:
+                    values = tf.concat((prior.values, values), axis=0)
+                    indices = tf.concat((prior.indices, indices), axis=0)
+                # Bound the stored gradient by unique embedding IDs instead of
+                # retaining one gradient row for every embedding lookup.
                 unique, segments = tf.unique(indices)
                 values = tf.math.unsorted_segment_sum(values, segments, tf.shape(unique)[0])
-                grad = tf.IndexedSlices(values, unique, original.dense_shape)
-                checks.append(tf.reduce_all(tf.math.is_finite(values)))
+                merged.append(tf.IndexedSlices(values, unique, grad.dense_shape))
             else:
-                grad = value / scale
-                checks.append(tf.reduce_all(tf.math.is_finite(grad)))
-            grads.append(grad)
-        finite = tf.reduce_all(tf.stack(checks)) & tf.math.is_finite(loss)
-        return loss, tuple(grads), tf.cast(finite, tf.int32)
+                values = tf.cast(grad, tf.float32)
+                merged.append(values if prior is None else prior + values)
+        return prior_loss + loss, tuple(merged)
 
-    def _compute(self, features, labels, weights, normalizer, scale):
-        loss, grads, finite = self.strategy.run(
-            self.replica_gradients, args=(features, labels, weights, normalizer, scale))
+    def _accumulate(self, features, labels, weights, normalizer, scale, previous):
+        return self.strategy.run(
+            self._replica_accumulate, args=(features, labels, weights, normalizer, scale, previous))
+
+    def _finish(self, accumulated, scale):
+        def replica_finish(loss, grads):
+            unscaled, checks = [], [tf.math.is_finite(loss)]
+            for grad in grads:
+                if isinstance(grad, tf.IndexedSlices):
+                    values = grad.values / scale
+                    unscaled.append(tf.IndexedSlices(values, grad.indices, grad.dense_shape))
+                else:
+                    values = grad / scale
+                    unscaled.append(values)
+                checks.append(tf.reduce_all(tf.math.is_finite(values)))
+            return tuple(unscaled), tf.cast(tf.reduce_all(tf.stack(checks)), tf.int32)
+
+        loss, prior_grads = accumulated
+        grads, finite = self.strategy.run(replica_finish, args=(loss, prior_grads))
         return (self.strategy.reduce(tf.distribute.ReduceOp.SUM, loss, axis=None),
                 grads, self.strategy.reduce(tf.distribute.ReduceOp.SUM, finite, axis=None))
+
+    def compute(self, microbatches, labels, normalizer, scale):
+        accumulated = None
+        for start in range(0, len(microbatches), self.replicas):
+            group = microbatches[start:start + self.replicas]
+
+            def distribute(context):
+                replica = int(context.replica_id_in_sync_group)
+                with tf.device(self.strategy.extended.worker_devices[replica]):
+                    if replica < len(group):
+                        features = group[replica]
+                        offset = (start + replica) * self.batch_size
+                        local_labels = labels[offset:offset + self.batch_size]
+                        weight = 1.0
+                    else:
+                        # Keep all replicas in the last collective. A single
+                        # zero-weight row has no effect on the update.
+                        features = {key: np.zeros_like(value[:1])
+                                    for key, value in group[0].items()}
+                        local_labels = np.zeros(1, dtype=np.float32)
+                        weight = 0.0
+                    return ({key: tf.convert_to_tensor(value, tf.int32)
+                             for key, value in features.items()},
+                            tf.convert_to_tensor(local_labels),
+                            tf.constant(weight, tf.float32))
+
+            inputs = self.strategy.experimental_distribute_values_from_function(distribute)
+            accumulated = self.accumulate(*inputs, normalizer, scale, accumulated)
+        return self.finish(accumulated, scale)
 
     def _apply(self, grads):
         def replica_apply(local_grads):
@@ -123,30 +138,28 @@ class DistributedTrainer:
         self.strategy.run(replica_apply, args=(grads,))
 
     def train_batch(self, features, labels):
+        """Train from already dense arrays, as used by the legacy data reader."""
+        microbatches = tuple(
+            {key: value[start:start + self.batch_size] for key, value in features.items()}
+            for start in range(0, len(labels), self.batch_size))
+        return self.train_microbatches(microbatches, labels)
+
+    def train_microbatches(self, microbatches, labels):
+        labels = np.asarray(labels, dtype=np.float32)
         count = len(labels)
         if not 0 < count <= self.effective_batch:
             raise ValueError("invalid effective batch length")
-        padding = self.effective_batch - count
-        # Only the final short batch is padded. Zero-weight rows do not enter
-        # the loss; the locked architecture has no batch norm or dropout.
-        if padding:
-            features = {k: np.pad(v, [(0, padding)] + [(0, 0)] * (v.ndim - 1))
-                        for k, v in features.items()}
-        labels = np.pad(np.asarray(labels, np.float32), (0, padding))
-        weights = np.concatenate((np.ones(count, np.float32), np.zeros(padding, np.float32)))
-        local_size = self.effective_batch // self.strategy.num_replicas_in_sync
-        def distribute(context):
-            i = int(context.replica_id_in_sync_group)
-            start, stop = i * local_size, (i + 1) * local_size
-            with tf.device(self.strategy.extended.worker_devices[i]):
-                return ({k: tf.convert_to_tensor(v[start:stop], tf.int32) for k, v in features.items()},
-                        tf.convert_to_tensor(labels[start:stop]),
-                        tf.convert_to_tensor(weights[start:stop]))
-        distributed = self.strategy.experimental_distribute_values_from_function(distribute)
+        if len(microbatches) != (count + self.batch_size - 1) // self.batch_size:
+            raise ValueError("microbatches do not match the effective batch length")
+        for start, features in enumerate(microbatches):
+            expected = min(self.batch_size, count - start * self.batch_size)
+            if any(len(value) != expected for value in features.values()):
+                raise ValueError("microbatch feature rows do not match the labels")
+        normalizer = tf.constant(float(count))
         for _ in range(32):
             loss, grads, finite = self.compute(
-                *distributed, tf.constant(float(count)), self.loss_scale.scale.read_value())
-            if int(finite.numpy()) == self.strategy.num_replicas_in_sync:
+                microbatches, labels, normalizer, self.loss_scale.scale.read_value())
+            if int(finite.numpy()) == self.replicas:
                 self.apply(grads)
                 if self.mixed:
                     self.loss_scale.good_updates.assign_add(1)
