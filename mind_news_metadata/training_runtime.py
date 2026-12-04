@@ -128,8 +128,8 @@ def bucketed_training_update(store, candidates, impressions, microbatch_size):
     return tuple(features), np.concatenate(labels).astype(np.float32)
 
 
-def iter_compact_eval_scores(store, split, batch_size, max_candidates, score_batch):
-    """Score length-bucketed batches and restore canonical order window by window."""
+def iter_compact_scores(store, split, batch_size, max_candidates, score_shards, replicas=1):
+    """Build packed batches per replica and restore canonical candidate order."""
     count = store.count_candidates(split)
     if max_candidates is not None:
         count = min(count, int(max_candidates))
@@ -142,9 +142,11 @@ def iter_compact_eval_scores(store, split, batch_size, max_candidates, score_bat
             order = np.argsort(store.history_lengths(split, impressions), kind="stable")
             for start in range(0, len(order), batch_size):
                 rows = order[start:start + batch_size]
-                features, labels, metadata = store.batch_selection(
-                    split, candidates[rows], impressions[rows], packed_text=True)
-                yield (offset, len(candidates)), rows, features, labels, metadata
+                shards = [rows] if replicas == 1 else np.array_split(rows, min(replicas, len(rows)))
+                batches = tuple(store.batch_selection(
+                    split, candidates[shard], impressions[shard], packed_text=True)
+                                for shard in shards)
+                yield (offset, len(candidates)), rows, batches
 
     batches = prefetch_batches(build_batches(), depth=1)
     try:
@@ -152,10 +154,11 @@ def iter_compact_eval_scores(store, split, batch_size, max_candidates, score_bat
             labels = np.empty(size, dtype=np.int32)
             scores = np.empty(size, dtype=np.float64)
             metadata = [None] * size
-            for _, rows, features, y, batch_metadata in window:
-                scores[rows] = score_batch(features, y, batch_metadata)
-                labels[rows] = y["click"]
-                for row, item in zip(rows, batch_metadata):
+            for _, rows, shards in window:
+                scores[rows] = score_shards(shards)
+                labels[rows] = np.concatenate([y["click"] for _, y, _ in shards])
+                items = (item for _, _, shard_metadata in shards for item in shard_metadata)
+                for row, item in zip(rows, items):
                     metadata[row] = item
             yield metadata, labels, scores
     finally:

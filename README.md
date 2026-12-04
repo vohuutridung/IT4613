@@ -344,10 +344,12 @@ Masking:
 - Unseen dev DID mask ratio: `0.92`.
 - Unseen test DID được map thành `UNK`.
 
-Lệnh `evaluate` dùng cùng đường encode text theo DID của training khi đọc bundle v3.
-Candidate có độ dài lịch sử gần nhau được xếp vào cùng batch trong một cửa sổ
-nhỏ. Điểm được trả về đúng thứ tự impression và candidate ban đầu trước khi
-tính metric. `--batch-size` điều khiển số candidate mỗi lượt forward.
+Lệnh `evaluate` và bước `predict` khi tạo submission dùng cùng đường encode
+text theo DID của training khi đọc bundle v3. Candidate có lịch sử dài gần
+nhau được xếp cùng batch trong một cửa sổ nhỏ. Điểm được trả về theo thứ tự
+candidate gốc trước khi tính metric hoặc ghi CSV. Khi predict trên nhiều GPU,
+mỗi GPU dựng bảng token theo DID cho phần candidate của mình. Log predict
+hiển thị `"text_encoding": "packed_by_did"` cho bundle v3.
 
 ## Logging
 

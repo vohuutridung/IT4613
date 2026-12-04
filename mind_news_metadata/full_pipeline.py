@@ -20,7 +20,7 @@ from .field_encoder import (TitleAbstractMetadataEncoder, load_glove_artifact,
                             load_pretrained_matrix, sha256_file)
 from .recommendation_model import NoBodyRecommendationModel, pointwise_bce_sum
 from .training_runtime import (batch_layout, bucketed_training_update, effective_batches,
-                               iter_compact_eval_scores, microbatch_selections, prefetch_batches)
+                               iter_compact_scores, microbatch_selections, prefetch_batches)
 from .distributed_training import DistributedTrainer, make_strategy
 from .recommendation_protocol import (aggregate_impression_metrics,
                                       learning_rate_at, partition_for_impression)
@@ -42,13 +42,23 @@ _PRE_PACKED_EVALUATION = {
     "mind_news_metadata/training_runtime.py":
         "eb7feb07bc850aa360aa2eaafcb0fb6ba06b7246c3bd5091b9d296265c968bcd",
 }
+_PRE_PACKED_PREDICTION = {
+    "mind_news_metadata/full_pipeline.py":
+        "f52aff7747055504b9e347931220166ba41f92649d901488cbd07c4ec630f84c",
+    "mind_news_metadata/prediction.py":
+        "eac459521c5bdd97be3f5924ad2f739e2df7f0e35f27a55fe2e8aa6819103ac6",
+    "mind_news_metadata/training_runtime.py":
+        "4b01abe947de5ba21c4ff32de34c5be93d756af973ab9267e19530f72219f465",
+}
 
 
-def matches_pre_packed_evaluation(saved, current):
-    """Recognize the previous training runtime across the evaluation-only changes."""
+def matches_pre_packed_inference(saved, current):
+    """Recognize training-equivalent code across inference-only changes."""
     return (isinstance(saved, dict)
-            and all(saved.get(key) == old_hash for key, old_hash in _PRE_PACKED_EVALUATION.items())
-            and {**saved, **{key: current.get(key) for key in _PRE_PACKED_EVALUATION}} == current)
+            and any(
+                all(saved.get(key) == old_hash for key, old_hash in previous.items())
+                and {**saved, **{key: current.get(key) for key in previous}} == current
+                for previous in (_PRE_PACKED_EVALUATION, _PRE_PACKED_PREDICTION)))
 
 
 def _json_hash(obj):
@@ -718,10 +728,10 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
                       },
                       total_optimizer_updates=total_updates,
                       implementation_fingerprint=implementation_fingerprint())
-    if resume and matches_pre_packed_evaluation(
+    if resume and matches_pre_packed_inference(
             prior_config.get("implementation_fingerprint"), run_config["implementation_fingerprint"]):
-        # Preserve the original run config hash when resuming a training run
-        # across this evaluation-only update. All other fields still match below.
+        # Preserve the original config hash across inference-only updates.
+        # All other fields still match below.
         run_config["implementation_fingerprint"] = prior_config["implementation_fingerprint"]
     config_hash = _json_hash(run_config)
     if resume:
@@ -1028,7 +1038,8 @@ def evaluate(model, store, split="dev", profile="dev_raw", train_dids=None,
 
     def scored_batches():
         if compact:
-            yield from iter_compact_eval_scores(store, split, batch_size, max_candidates, score_batch)
+            yield from iter_compact_scores(
+                store, split, batch_size, max_candidates, lambda shards: score_batch(*shards[0]))
             return
         remaining = None if max_candidates is None else int(max_candidates)
         for features, y, metadata in iter_ordered_batches(store, split, batch_size):

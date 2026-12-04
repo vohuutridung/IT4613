@@ -13,11 +13,13 @@ import tensorflow as tf
 from tqdm.auto import tqdm
 
 from .batch_data import make_batch_store
+from .compact_data import CompactNewsBatchStore
 from .full_pipeline import (DEFAULT_DB, ROOT, TRAINING_CONFIG, EXECUTION_CONFIG,
                             _candidate_mask, _json_hash, _to_tensors,
                             implementation_fingerprint, iter_ordered_batches,
-                            locked_artifacts, make_model, matches_pre_packed_evaluation)
+                            locked_artifacts, make_model, matches_pre_packed_inference)
 from .submission_format import format_impression_line, write_submission_zip
+from .training_runtime import iter_compact_scores
 
 
 # The pre-graph prediction implementation used by existing trained runs. Only
@@ -60,7 +62,7 @@ _PRE_PACKED_TEXT = {
 
 
 def validate_inference_implementation(saved, current):
-    if saved == current or matches_pre_packed_evaluation(saved, current):
+    if saved == current or matches_pre_packed_inference(saved, current):
         return
     path = "mind_news_metadata/prediction.py"
     if isinstance(saved, dict) and saved.get(path) in (
@@ -172,14 +174,21 @@ class ParallelPredictor:
             return self._forward(self.steps[0], self.devices[0], features)
         count = len(next(iter(features.values())))
         width, extra = divmod(count, len(self.devices))
-        futures = []
+        shards = []
         start = 0
-        for index, (step, device) in enumerate(zip(self.steps, self.devices)):
+        for index in range(len(self.devices)):
             stop = start + width + int(index < extra)
             if stop > start:
-                shard = {key: value[start:stop] for key, value in features.items()}
-                futures.append(self.pool.submit(self._forward, step, device, shard))
+                shards.append({key: value[start:stop] for key, value in features.items()})
             start = stop
+        return self.score_shards(shards)
+
+    def score_shards(self, shards):
+        """Score independently packed inputs without slicing their token tables."""
+        if self.pool is None:
+            return self._forward(self.steps[0], self.devices[0], shards[0])
+        futures = [self.pool.submit(self._forward, step, device, shard)
+                   for step, device, shard in zip(self.steps, self.devices, shards)]
         return np.concatenate([future.result() for future in futures])
 
     def memory_snapshot(self, candidates):
@@ -295,8 +304,11 @@ def predict(run_dir, split="test", profile="test", train_dids_path=None,
         elif (replica_prefix != prefix or replica_config["config_sha256"] != run_config["config_sha256"]):
             raise ValueError("checkpoint changed while loading prediction replicas")
         models.append(model)
+    compact = isinstance(store, CompactNewsBatchStore)
+    text_encoding = "packed_by_did" if compact else "dense"
     print(json.dumps({"prediction_devices": devices, "replicas": replicas,
                       "global_batch_size": batch_size,
+                      "text_encoding": text_encoding,
                       "max_batch_size_per_device": (batch_size + replicas - 1) // replicas}), flush=True)
     train_dids = (train_did_set(train_dids_path, run_config["config"]["inputs"]["database"])
                   if train_dids_path else None)
@@ -307,6 +319,7 @@ def predict(run_dir, split="test", profile="test", train_dids_path=None,
     tmp = out_path.with_suffix(out_path.suffix + ".tmp")
     count = 0
     batches = 0
+    scored = 0
     predictor = None
     first_memory = last_memory = None
     total_candidates = store.count_candidates(split)
@@ -314,39 +327,59 @@ def predict(run_dir, split="test", profile="test", train_dids_path=None,
         total_candidates = min(total_candidates, int(max_candidates))
     progress = tqdm(total=total_candidates, unit="candidate",
                     desc="predict {}".format(split), dynamic_ncols=True, mininterval=1.0)
-    with ExitStack() as resources, gzip.open(tmp, "wt", encoding="utf-8", newline="") as stream:
+    with progress, ExitStack() as resources, gzip.open(tmp, "wt", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["split", "impression_id", "candidate_position", "news_id", "probability"])
-        for features, labels, meta in iter_ordered_batches(store, split, batch_size):
-            if max_candidates is not None and count >= max_candidates:
-                break
-            take = len(meta) if max_candidates is None else min(len(meta), max_candidates - count)
-            features = {k: v[:take] for k, v in features.items()}
-            labels = {k: v[:take] for k, v in labels.items()}
-            meta = meta[:take]
-            if split == "test" and bool(labels["labeled"].any()):
-                raise ValueError("test labels must remain null")
-            if split != "test" and not bool(labels["labeled"].all()):
-                raise ValueError("labeled split contains unlabeled rows")
-            features = _candidate_mask(features, meta, profile, train_dids)
+
+        def score(shards):
+            nonlocal predictor, batches, scored, first_memory, last_memory
+            masked = []
+            take = 0
+            for features, labels, meta in shards:
+                if split == "test" and bool(labels["labeled"].any()):
+                    raise ValueError("test labels must remain null")
+                if split != "test" and not bool(labels["labeled"].all()):
+                    raise ValueError("labeled split contains unlabeled rows")
+                masked.append(_candidate_mask(features, meta, profile, train_dids))
+                take += len(meta)
             if predictor is None:
-                predictor = resources.enter_context(ParallelPredictor(models, devices, features))
-            probs = predictor(features)
+                predictor = resources.enter_context(ParallelPredictor(models, devices, masked[0]))
+            probs = predictor.score_shards(masked) if compact else predictor(masked[0])
             if probs.shape != (take,):
                 raise ValueError("prediction returned {} probabilities for {} candidates".format(
                     probs.shape, take))
             if not np.isfinite(probs).all():
                 raise ValueError("non-finite probability")
-            for row, prob in zip(meta, probs):
-                writer.writerow([split, row["impression_id"], row["position"], row["news_id"], "{:.9g}".format(float(prob))])
-            count += take
+            scored += take
             batches += 1
             progress.update(take)
             if batches == 1 or batches % 500 == 0:
-                last_memory = predictor.memory_snapshot(count)
+                last_memory = predictor.memory_snapshot(scored)
                 if batches == 1:
                     first_memory = last_memory
-    progress.close()
+            return probs
+
+        def dense_scores():
+            for features, labels, meta in iter_ordered_batches(store, split, batch_size):
+                remaining = total_candidates - scored
+                if remaining < len(meta):
+                    features = {k: v[:remaining] for k, v in features.items()}
+                    labels = {k: v[:remaining] for k, v in labels.items()}
+                    meta = meta[:remaining]
+                yield meta, labels["click"], score(((features, labels, meta),))
+                if scored >= total_candidates:
+                    break
+
+        results = (iter_compact_scores(store, split, batch_size, max_candidates, score, replicas=replicas)
+                   if compact else dense_scores())
+        resources.callback(results.close)
+        for meta, _, probs in results:
+            writer.writerows(
+                (split, row["impression_id"], row["position"], row["news_id"], "{:.9g}".format(float(prob)))
+                for row, prob in zip(meta, probs))
+            count += len(meta)
+    if count != total_candidates:
+        raise ValueError("prediction wrote {} candidates, expected {}".format(count, total_candidates))
     os.replace(tmp, out_path)
     manifest = {"status": "LOCAL_PREDICTIONS_WRITTEN" if max_candidates is None else "PILOT_ONLY_PARTIAL_PREDICTIONS",
                 "full_split": max_candidates is None, "split": split,
@@ -360,6 +393,7 @@ def predict(run_dir, split="test", profile="test", train_dids_path=None,
                 "inference_implementation_fingerprint": run_config["inference_implementation_fingerprint"],
                 "inference_execution": {"mode": "tf.function", "batch_size": batch_size,
                                         "replicas": replicas, "devices": devices,
+                                        "text_encoding": text_encoding,
                                         "batch_size_semantics": "global across prediction devices",
                                         "first_memory": first_memory, "last_memory": last_memory},
                 "field_order": list(TRAINING_CONFIG["field_order"]),

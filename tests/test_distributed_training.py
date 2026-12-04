@@ -50,7 +50,7 @@ class DistributedTrainingTest(unittest.TestCase):
         tf.keras.mixed_precision.set_global_policy("float32")
 
     def test_inference_accepts_only_the_known_execution_migration(self):
-        from mind_news_metadata.full_pipeline import _PRE_PACKED_EVALUATION
+        from mind_news_metadata.full_pipeline import _PRE_PACKED_EVALUATION, _PRE_PACKED_PREDICTION
         from mind_news_metadata.prediction import (
             _LEGACY_PREDICTION_SHA256, _GRAPH_PREDICTION_SHA256,
             _PRE_PARALLEL_PIPELINE_SHA256, _PRE_MICROBATCH_PADDING, _PRE_PACKED_TEXT,
@@ -60,7 +60,8 @@ class DistributedTrainingTest(unittest.TestCase):
         current = {path: "updated", "model.py": "original"}
         validate_inference_implementation(saved, current)
         validate_inference_implementation(current, current)
-        for previous in (_PRE_MICROBATCH_PADDING, _PRE_PACKED_TEXT, _PRE_PACKED_EVALUATION):
+        for previous in (_PRE_MICROBATCH_PADDING, _PRE_PACKED_TEXT, _PRE_PACKED_EVALUATION,
+                         _PRE_PACKED_PREDICTION):
             old_v3 = {**previous, "model.py": "original"}
             current_v3 = {**dict.fromkeys(previous, "current"), "model.py": "original"}
             validate_inference_implementation(old_v3, current_v3)
@@ -154,6 +155,40 @@ class DistributedTrainingTest(unittest.TestCase):
             np.testing.assert_array_equal(parallel(sample), sample["ids"][:, 0])
         with self.assertRaises(RuntimeError):
             parallel(sample)  # executor shutdown on context exit
+
+    def test_packed_prediction_writes_canonical_csv_from_two_replicas(self):
+        import csv
+        import gzip
+
+        from mind_news_metadata.compact_data import CompactNewsBatchStore
+        from mind_news_metadata.prediction import predict
+        from test_kaggle_workflow import CompactStoreTest
+
+        class Scorer(tf.keras.Model):
+            def call(self, inputs, training=False):
+                ids = tf.gather(inputs["text_news"], inputs["cur_text_rows"])
+                return {"probabilities": tf.cast(ids, tf.float32) / 10}
+
+        with tempfile.TemporaryDirectory() as folder:
+            prepared = CompactStoreTest()._fixture(Path(folder))
+            np.save(prepared / "compact/behaviors/train/history_offsets.npy", np.asarray([0, 2, 3]))
+            store = CompactNewsBatchStore(prepared)
+            output = Path(folder) / "scores.csv.gz"
+            config = {"config_sha256": "config", "config": {"inputs": {}, "implementation_fingerprint": {}},
+                      "inference_implementation_fingerprint": {}}
+            with patch("mind_news_metadata.prediction.prediction_devices", return_value=DEVICES), patch(
+                    "mind_news_metadata.prediction.load_run",
+                    side_effect=lambda *args: (Scorer(), store, "ckpt-1", config)), patch(
+                    "mind_news_metadata.prediction.checkpoint_digest", return_value={"sha256": "ckpt"}):
+                manifest = predict(folder, split="train", profile="dev_raw", output=output,
+                                   batch_size=2, replicas=2)
+            self.assertEqual(manifest["rows"], 3)
+            self.assertEqual(manifest["inference_execution"]["text_encoding"], "packed_by_did")
+            with gzip.open(output, "rt") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([(row["impression_id"], row["candidate_position"]) for row in rows],
+                             [("10", "0"), ("10", "1"), ("11", "0")])
+            np.testing.assert_allclose([float(row["probability"]) for row in rows], [0.3, 0.4, 0.2])
 
     def build(self, replicas=2, precision="float32", xla=False):
         tf.keras.mixed_precision.set_global_policy(precision)
