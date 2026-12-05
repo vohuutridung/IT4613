@@ -3,6 +3,7 @@ from pathlib import Path
 
 import tensorflow as tf
 
+from .ablations import REMOVED_FIELDS, normalize_ablation
 from .encoder_config import ENCODER_CONFIG
 from mind_config import TRAINING_CONFIG
 
@@ -94,8 +95,12 @@ class TitleAbstractMetadataEncoder(tf.keras.Model):
 
     def __init__(self, vocab_sizes, word_matrix=None, entity_matrix=None, type_matrix=None,
                  initializer_seed=None, initialized_test_only=False,
-                 word_matrix_verified=False):
+                 word_matrix_verified=False, ablation=None):
         super(TitleAbstractMetadataEncoder, self).__init__(name=ENCODER_CONFIG.variant)
+        self.ablation = normalize_ablation(ablation)
+        removed = REMOVED_FIELDS[self.ablation]
+        self.field_order = tuple(field for field in self.FIELD_ORDER if field not in removed)
+        self.text_names = tuple(name for name in ("title", "abstract") if f"cur_{name}" in self.field_order)
         d = ENCODER_CONFIG.embedding_dim
         self.initialized_test_only = bool(initialized_test_only)
         if word_matrix is not None and not isinstance(word_matrix, VerifiedWordMatrix):
@@ -126,29 +131,36 @@ class TitleAbstractMetadataEncoder(tf.keras.Model):
             return tf.keras.layers.Embedding(int(vocab_sizes[field]), d,
                     embeddings_initializer=ENCODER_CONFIG.embedding_initializer if initializer_seed is None else init,
                     name=field + "_embedding", trainable=trainable)
-        self.uid_emb = emb("uid")
-        self.did_emb = emb("did")
-        self.cat_emb = emb("cat")
-        self.subcat_emb = emb("sub_cat")
-        self.entity_emb = emb("entity", entity_matrix)
-        self.type_emb = emb("entity_type", type_matrix)
+        if self.ablation != "wo-user-id":
+            self.uid_emb = emb("uid")
+        if self.ablation != "wo-news-id":
+            self.did_emb = emb("did")
+        if self.ablation != "wo-category":
+            self.cat_emb = emb("cat")
+            self.subcat_emb = emb("sub_cat")
+        if self.ablation != "wo-entity":
+            self.entity_emb = emb("entity", entity_matrix)
+            self.type_emb = emb("entity_type", type_matrix)
         self.word_emb = emb("word", word_matrix)
-        self.text_pool = {name: MaskedAttention(name=name + "_pool",
-                                trainable=TRAINING_CONFIG["embedding_trainable"]["attention_and_din"])
-                          for name in ("title", "abstract")}
-        self.entity_pool = MaskedAttention(name="entity_pool",
-                                           trainable=TRAINING_CONFIG["embedding_trainable"]["attention_and_din"])
-        self.his_id_pool = MaskedAttention(name="his_id_pool",
-                                           trainable=TRAINING_CONFIG["embedding_trainable"]["attention_and_din"])
-        self.his_cat_pool = MaskedAttention(name="his_cat_pool",
-                                            trainable=TRAINING_CONFIG["embedding_trainable"]["attention_and_din"])
-        self.text_din = {name: DinAttention(
-                            name="his_" + name + "_din",
-                            trainable=TRAINING_CONFIG["embedding_trainable"]["attention_and_din"])
-                         for name in ("title", "abstract")}
-        self.entity_din = DinAttention(
-            name="his_entity_din",
-            trainable=TRAINING_CONFIG["embedding_trainable"]["attention_and_din"])
+        trainable = TRAINING_CONFIG["embedding_trainable"]["attention_and_din"]
+        self.text_pool = {name: MaskedAttention(name=name + "_pool", trainable=trainable)
+                          for name in self.text_names}
+        if self.ablation != "wo-entity":
+            self.entity_pool = MaskedAttention(name="entity_pool", trainable=trainable)
+        if self.ablation != "wo-news-id":
+            self.his_id_pool = MaskedAttention(name="his_id_pool", trainable=trainable)
+        if self.ablation != "wo-category":
+            self.his_cat_pool = MaskedAttention(name="his_cat_pool", trainable=trainable)
+        if self.ablation == "wo-din":
+            self.text_history_pool = {
+                name: MaskedAttention(name=f"his_{name}_pool", trainable=trainable)
+                for name in self.text_names}
+            self.entity_history_pool = MaskedAttention(name="his_entity_pool", trainable=trainable)
+        else:
+            self.text_din = {name: DinAttention(name=f"his_{name}_din", trainable=trainable)
+                             for name in self.text_names}
+            if self.ablation != "wo-entity":
+                self.entity_din = DinAttention(name="his_entity_din", trainable=trainable)
         self.last_queries = {}
         self._has_pretrained_words = isinstance(word_matrix, VerifiedWordMatrix)
         self._has_pretrained_entity_ids = entity_matrix is not None
@@ -176,7 +188,12 @@ class TitleAbstractMetadataEncoder(tf.keras.Model):
         flat = tf.reshape(ids, [-1, l])
         vec = self._text(flat, name)
         vec = tf.reshape(vec, [b, t, ENCODER_CONFIG.embedding_dim])
-        return self.text_din[name](query, vec, mask)
+        return self._pool_text_history(name, query, vec, mask)
+
+    def _pool_text_history(self, name, query, values, mask):
+        if self.ablation == "wo-din":
+            return self.text_history_pool[name](values, mask)[0]
+        return self.text_din[name](query, values, mask)
 
     def _packed_text(self, f, name):
         values = self.word_emb(f["text_" + name + "_word_ids"])
@@ -185,69 +202,66 @@ class TitleAbstractMetadataEncoder(tf.keras.Model):
         current = tf.gather(news, f["cur_text_rows"])
         branch_history = f"his_{name}_text_rows"
         history_rows = f[branch_history] if branch_history in f else f["his_text_rows"]
-        history = self.text_din[name](
-            current, tf.gather(news, history_rows), tf.gather(present, history_rows))
+        history = self._pool_text_history(
+            name, current, tf.gather(news, history_rows), tf.gather(present, history_rows))
         return current, history
+
     def _entity_history(self, ids, types, query, branch):
         vec = self._entity_vectors(ids, types)
+        mask = tf.not_equal(ids, ENCODER_CONFIG.pad_id)
+        if self.ablation == "wo-din":
+            return self.entity_history_pool(vec, mask)[0]
         self.last_queries[branch] = query
-        return self.entity_din(query, vec, tf.not_equal(ids, ENCODER_CONFIG.pad_id))
+        return self.entity_din(query, vec, mask)
 
     def call_structured(self, f):
-        raw_uid = f["uid"]
-        uid_ids = tf.where(raw_uid < int(self.uid_emb.input_dim), raw_uid,
-                           tf.ones_like(raw_uid) * int(ENCODER_CONFIG.unk_id))
-        uid = self.uid_emb(uid_ids)
-        did = self.did_emb(f["did"])
-        his_id_values = self.did_emb(f["his_id"])
-        # his_pooling=att is query-free in this reimplementation; upstream passes
-        # candidate demb at call-site, but the dependency's attention signature
-        # and query use were not recovered.
-        his_id = self.his_id_pool(
-            his_id_values, tf.not_equal(f["his_id"], ENCODER_CONFIG.pad_id))[0]
-        cat = self.cat_emb(f["cat"])
-        subcat = self.subcat_emb(f["sub_cat"])
-        title_ent = self._entity(f["title_entities"], f["title_entity_types"])
-        abstract_ent = self._entity(f["abstract_entities"], f["abstract_entity_types"])
-        his_title_ent = self._entity_history(f["his_title_merge_entities"],
-                    f["his_title_merge_entity_types"], title_ent, "his_title_merge_entities")
-        his_abstract_ent = self._entity_history(f["his_abstract_merge_entities"],
-                    f["his_abstract_merge_entity_types"], abstract_ent, "his_abstract_merge_entities")
-        his_cats = self.his_cat_pool(self.cat_emb(f["his_cats"]),
-                                     tf.not_equal(f["his_cats"], ENCODER_CONFIG.pad_id))[0]
-        his_subcats = self.his_cat_pool(self.subcat_emb(f["his_sub_cats"]),
-                                        tf.not_equal(f["his_sub_cats"], ENCODER_CONFIG.pad_id))[0]
-        return {"uid": uid, "did": did, "his_id": his_id, "cat": cat,
-                "sub_cat": subcat, "title_entities": title_ent,
-                "abstract_entities": abstract_ent,
-                "his_title_merge_entities": his_title_ent,
-                "his_abstract_merge_entities": his_abstract_ent,
-                "his_cats": his_cats, "his_sub_cats": his_subcats}
+        fields = {}
+        if self.ablation != "wo-user-id":
+            raw_uid = f["uid"]
+            uid_ids = tf.where(raw_uid < int(self.uid_emb.input_dim), raw_uid,
+                               tf.ones_like(raw_uid) * int(ENCODER_CONFIG.unk_id))
+            fields["uid"] = self.uid_emb(uid_ids)
+        if self.ablation != "wo-news-id":
+            fields["did"] = self.did_emb(f["did"])
+            # The baseline ID pool is query-free in this reimplementation.
+            fields["his_id"] = self.his_id_pool(
+                self.did_emb(f["his_id"]), tf.not_equal(f["his_id"], ENCODER_CONFIG.pad_id))[0]
+        if self.ablation != "wo-category":
+            fields["cat"] = self.cat_emb(f["cat"])
+            fields["sub_cat"] = self.subcat_emb(f["sub_cat"])
+        if self.ablation != "wo-entity":
+            title_ent = self._entity(f["title_entities"], f["title_entity_types"])
+            abstract_ent = self._entity(f["abstract_entities"], f["abstract_entity_types"])
+            fields["title_entities"] = title_ent
+            fields["abstract_entities"] = abstract_ent
+            fields["his_title_merge_entities"] = self._entity_history(f["his_title_merge_entities"],
+                f["his_title_merge_entity_types"], title_ent, "his_title_merge_entities")
+            fields["his_abstract_merge_entities"] = self._entity_history(f["his_abstract_merge_entities"],
+                f["his_abstract_merge_entity_types"], abstract_ent, "his_abstract_merge_entities")
+        if self.ablation != "wo-category":
+            fields["his_cats"] = self.his_cat_pool(self.cat_emb(f["his_cats"]),
+                tf.not_equal(f["his_cats"], ENCODER_CONFIG.pad_id))[0]
+            fields["his_sub_cats"] = self.his_cat_pool(self.subcat_emb(f["his_sub_cats"]),
+                tf.not_equal(f["his_sub_cats"], ENCODER_CONFIG.pad_id))[0]
+        return fields
 
     def call(self, f, training=False):
         if not self._has_pretrained_words and not self.initialized_test_only:
             raise ValueError("15-field forward requires a verified word_matrix; pass initialized_test_only=True only for synthetic smoke fixtures")
-        structured = self.call_structured(f)
-        if "text_news" in f:
-            cur_title, his_title = self._packed_text(f, "title")
-            cur_abstract, his_abstract = self._packed_text(f, "abstract")
-        else:
-            cur_title = self._text(f["cur_title_tokens"], "title")
-            his_title = self._text_history(f["his_title_tokens"],
-                        tf.reduce_any(tf.not_equal(f["his_title_tokens"], ENCODER_CONFIG.pad_id), axis=-1),
-                        "title", cur_title)
-            cur_abstract = self._text(f["cur_abstract_tokens"], "abstract")
-            his_abstract = self._text_history(f["his_abstract_tokens"],
-                        tf.reduce_any(tf.not_equal(f["his_abstract_tokens"], ENCODER_CONFIG.pad_id), axis=-1),
-                        "abstract", cur_abstract)
-        outputs = [structured[k] for k in self.FIELD_ORDER[:11]]
-        outputs += [cur_title, his_title, cur_abstract, his_abstract]
-        result = dict(zip(self.FIELD_ORDER, outputs))
-        self.last_queries["his_title"] = cur_title
-        self.last_queries["his_abstract"] = cur_abstract
-        if tuple(result.keys()) != self.FIELD_ORDER:
-            raise AssertionError("15-field output order differs from encoder contract")
-        return result
+        fields = self.call_structured(f)
+        for name in self.text_names:
+            if "text_news" in f:
+                current, history = self._packed_text(f, name)
+            else:
+                current = self._text(f[f"cur_{name}_tokens"], name)
+                ids = f[f"his_{name}_tokens"]
+                mask = tf.reduce_any(tf.not_equal(ids, ENCODER_CONFIG.pad_id), axis=-1)
+                history = self._text_history(ids, mask, name, current)
+            fields[f"cur_{name}"] = current
+            fields[f"his_{name}"] = history
+            if self.ablation != "wo-din":
+                self.last_queries[f"his_{name}"] = current
+        return {field: fields[field] for field in self.field_order}
 
 
 def load_pretrained_matrix(path, expected_rows, expected_width, expected_vocab_sha256, actual_vocab_sha256):

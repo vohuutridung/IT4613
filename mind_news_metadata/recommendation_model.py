@@ -14,21 +14,28 @@ from mind_config import ENCODER_CONFIG, TRAINING_CONFIG
 # at module scope and expose it on the layer as the public contract.
 _FIELD_COUNT = len(ENCODER_CONFIG.field_order)
 _FIELD_PAIRS = tuple((i, j) for i in range(_FIELD_COUNT) for j in range(i + 1, _FIELD_COUNT))
-_FLAT_PAIR_INDICES = tuple(i * _FIELD_COUNT + j for i, j in _FIELD_PAIRS)
 
 
 class FieldInteraction(tf.keras.layers.Layer):
-    """Flatten 15 fields and append one dot product for every i < j pair."""
+    """Flatten active fields and optionally append their pairwise dot products."""
     FIELD_COUNT = _FIELD_COUNT
     WIDTH = ENCODER_CONFIG.embedding_dim
     PAIRS = _FIELD_PAIRS
 
+    def __init__(self, *, field_count=_FIELD_COUNT, use_pairwise=True, **kwargs):
+        super().__init__(**kwargs)
+        self.field_count = field_count
+        self.use_pairwise = use_pairwise
+        self.pair_indices = tuple(i * field_count + j for i in range(field_count)
+                                  for j in range(i + 1, field_count)) if use_pairwise else ()
+
     def call(self, fields):
-        stacked = tf.cast(tf.stack(fields, axis=1), tf.float32)  # [B, 15, 100]
-        flat = tf.reshape(stacked, [tf.shape(stacked)[0], self.FIELD_COUNT * self.WIDTH])
+        stacked = tf.cast(tf.stack(fields, axis=1), tf.float32)
+        flat = tf.reshape(stacked, [tf.shape(stacked)[0], self.field_count * self.WIDTH])
+        if not self.use_pairwise:
+            return flat, stacked, flat[:, :0]
         gram = tf.matmul(stacked, stacked, transpose_b=True)
-        dots = tf.gather(tf.reshape(gram, [-1, self.FIELD_COUNT ** 2]),
-                         _FLAT_PAIR_INDICES, axis=1)
+        dots = tf.gather(tf.reshape(gram, [-1, self.field_count ** 2]), self.pair_indices, axis=1)
         return tf.concat([flat, dots], axis=1), stacked, dots
 
 
@@ -41,7 +48,8 @@ class NoBodyRecommendationModel(tf.keras.Model):
         if TRAINING_CONFIG["weight_decay"] != 0.0:
             raise NotImplementedError("weight decay is not implemented by the selected Adam reimplementation")
         self.field_encoder = field_encoder
-        self.interaction = FieldInteraction(name="field_concat_dot")
+        self.interaction = FieldInteraction(name="field_concat_dot",
+            field_count=len(field_encoder.field_order), use_pairwise=field_encoder.ablation != "wo-pairwise")
         # The layer widths and activation come from the canonical model config.
         # Keras initializers remain a declared reimplementation choice.
         self.hidden = [
@@ -60,9 +68,9 @@ class NoBodyRecommendationModel(tf.keras.Model):
 
     def call(self, inputs, training=False):
         fields = self.field_encoder(inputs, training=training)
-        if tuple(fields.keys()) != self.field_encoder.FIELD_ORDER:
-            raise ValueError("field order does not match the locked 15-field contract")
-        x, stacked, dots = self.interaction([fields[k] for k in self.field_encoder.FIELD_ORDER])
+        if tuple(fields) != self.field_encoder.field_order:
+            raise ValueError("field order does not match the active model contract")
+        x, stacked, dots = self.interaction([fields[k] for k in self.field_encoder.field_order])
         interaction_values = x
         for layer in self.hidden:
             x = layer(x, training=training)

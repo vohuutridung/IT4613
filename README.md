@@ -131,6 +131,51 @@ toàn bộ dữ liệu của trường đó. Cờ này cũng dùng được vớ
 hình đã lưu cùng checkpoint. So sánh `elapsed_seconds` trong
 `recommendation_runs/partition-0/training_progress.json` cho phần train.
 
+### Ablation từng thành phần
+
+Chọn một giá trị `--ablation` cho mỗi lần train. Dùng lại prepared bundle và
+giữ cùng partition, seed, batch, precision và `--input-limits` cho tất cả các dòng.
+
+| `--ablation` | Thay đổi | Số field |
+| --- | --- | ---: |
+| `full` | Full Model (Single) | 15 |
+| `wo-din` | Đổi DIN trên lịch sử title, abstract và hai nhánh entity sang masked attention pooling theo vector lịch sử, không dùng query của bài ứng viên | 15 |
+| `wo-pairwise` | Đưa 15 vector nối trực tiếp vào MLP, bỏ 105 tích vô hướng | 15 |
+| `wo-user-id` | Bỏ `uid` | 14 |
+| `wo-news-id` | Bỏ embedding DID của ứng viên (`did`) và lịch sử (`his_id`). DID vẫn dùng để tra nội dung và ghép kết quả với ứng viên | 13 |
+| `wo-title` | Bỏ `cur_title` và `his_title` từ token title | 13 |
+| `wo-entity` | Bỏ entity và entity type của title/abstract ở ứng viên và lịch sử | 11 |
+| `wo-abstract` | Bỏ `cur_abstract` và `his_abstract` từ token abstract | 13 |
+| `wo-category` | Bỏ category và subcategory của ứng viên và lịch sử | 11 |
+
+Khi bỏ field, MLP nhận các vector còn lại và tích vô hướng giữa chúng.
+Chạy ví dụ sau để train `wo-din` và lấy metric trên dev.
+
+```bash
+PREPARED=/kaggle/input/CHANGE_ME_PREPARED/prepared
+WORK=/kaggle/working/mind15-ablation
+VARIANT=wo-din
+RUN="$WORK/recommendation_runs/ablations/$VARIANT/partition-0"
+
+bash deployment/kaggle/run.sh \
+  --mode train --ablation "$VARIANT" --partition 0 \
+  --prepared-root "$PREPARED" --work-root "$WORK"
+
+bash deployment/kaggle/run.sh \
+  --mode evaluate --run-dir "$RUN" \
+  --prepared-root "$PREPARED" --work-root "$WORK"
+```
+
+Run `full` nằm tại `$WORK/recommendation_runs/partition-0`. Khi resume bằng
+`--mode train`, giữ cùng `--ablation` để chọn thư mục run. `evaluate` và `submit`
+đọc variant và input limits từ `run_config.json` của `--run-dir`.
+
+`evaluate` mặc định lưu `metrics-dev_new_did_masked.json` trong run. Dùng
+`--eval-profile dev_raw` nếu baseline lấy từ dev không mask DID. Trong JSON,
+`metrics.valid_groups_only` có `auc`, `mrr_all_positives`, `ndcg@5` và `ndcg@10`
+trên thang 0–1. Nếu dòng Full Model lấy từ leaderboard test, tạo ZIP cho từng
+dòng bằng `--mode submit --run-dir "$RUN"` và lấy metric từ cùng leaderboard.
+
 ### 4. Resume
 
 ```bash

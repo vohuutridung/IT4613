@@ -81,9 +81,15 @@ class DistributedTrainingTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fingerprint"):
                 validate_inference_implementation(incompatible, current)
 
-        from mind_news_metadata.full_pipeline import _PRE_INPUT_LIMITS, implementation_fingerprint
+        from mind_news_metadata.full_pipeline import (
+            _PRE_INPUT_LIMITS, implementation_fingerprint, pre_ablation_fingerprint,
+        )
         current = implementation_fingerprint()
-        full_run = {**current, **_PRE_INPUT_LIMITS}
+        pre_ablation = pre_ablation_fingerprint(current)
+        validate_inference_implementation(pre_ablation, current, input_limits={"max_history": 1})
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            validate_inference_implementation(pre_ablation, current, ablation="wo-din")
+        full_run = {**pre_ablation, **_PRE_INPUT_LIMITS}
         validate_inference_implementation(full_run, current)
         with self.assertRaisesRegex(ValueError, "fingerprint"):
             validate_inference_implementation(full_run, current, input_limits={"max_history": 1})
@@ -338,6 +344,63 @@ class DistributedTrainingTest(unittest.TestCase):
             np.testing.assert_allclose(model(packed)["stacked_fields"],
                                        model(dense)["stacked_fields"], rtol=2e-5, atol=2e-6)
 
+    def test_ablation_fields_dense_packed_gradients_and_checkpoint(self):
+        from test_kaggle_workflow import CompactStoreTest
+        from mind_news_metadata.compact_data import CompactNewsBatchStore
+        from mind_news_metadata.field_encoder import TitleAbstractMetadataEncoder
+        from mind_news_metadata.recommendation_model import NoBodyRecommendationModel
+
+        variants = {
+            "full": (1605, ()),
+            "wo-din": (1605, ()),
+            "wo-pairwise": (1500, ()),
+            "wo-user-id": (1491, ("uid",)),
+            "wo-news-id": (1378, ("did", "his_id")),
+            "wo-title": (1378, ("cur_title", "his_title")),
+            "wo-entity": (1155, ("title_entities", "abstract_entities",
+                                 "his_title_merge_entities", "his_abstract_merge_entities")),
+            "wo-abstract": (1378, ("cur_abstract", "his_abstract")),
+            "wo-category": (1155, ("cat", "sub_cat", "his_cats", "his_sub_cats")),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            store = CompactNewsBatchStore(CompactStoreTest()._fixture(Path(folder)))
+            selection = store.select_candidates("train", limit=3)
+            dense = store.batch_selection("train", *selection)[0]
+            packed = store.batch_selection("train", *selection, packed_text=True)[0]
+
+            def build(variant):
+                encoder = TitleAbstractMetadataEncoder(store.vocab_sizes(), ablation=variant,
+                    initialized_test_only=True, initializer_seed=12)
+                return NoBodyRecommendationModel(encoder)
+
+            for variant, (width, removed) in variants.items():
+                with self.subTest(variant=variant):
+                    model = build(variant)
+                    with tf.GradientTape() as tape:
+                        result = model(packed, training=True)
+                        loss = tf.reduce_sum(result["logits"])
+                    gradients = tape.gradient(loss, model.trainable_variables)
+                    self.assertTrue(all(gradient is not None for gradient in gradients))
+                    expected_fields = tuple(field for field in TitleAbstractMetadataEncoder.FIELD_ORDER
+                                            if field not in removed)
+                    self.assertEqual(tuple(result["fields"]), expected_fields)
+                    self.assertEqual(result["interaction"].shape, (3, width))
+                    self.assertEqual(int(result["pairwise_dots"].shape[1]),
+                                     width - 100 * len(expected_fields))
+                    np.testing.assert_allclose(model(dense)["logits"], result["logits"],
+                                               rtol=2e-5, atol=2e-6)
+                    if variant == "wo-din":
+                        # The first two candidates share a history and have different title tokens.
+                        fields = result["fields"]
+                        self.assertFalse(np.allclose(fields["cur_title"][0], fields["cur_title"][1]))
+                        np.testing.assert_allclose(fields["his_title"][0], fields["his_title"][1])
+                        self.assertFalse(any(isinstance(layer, DinAttention) for layer in model.submodules))
+                    path = tf.train.Checkpoint(model=model).save(str(Path(folder) / variant))
+                    restored = build(variant)
+                    restored(dense)
+                    tf.train.Checkpoint(model=restored).restore(path).assert_consumed()
+                    np.testing.assert_array_equal(restored(packed)["logits"], result["logits"])
+
     def test_evaluate_reuses_packed_graph_and_keeps_metric_order(self):
         from test_kaggle_workflow import CompactStoreTest
         from mind_news_metadata.compact_data import CompactNewsBatchStore
@@ -408,8 +471,8 @@ class DistributedTrainingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             seen_limits = []
-            def model_factory(db, input_limits=None):
-                seen_limits.append(input_limits)
+            def model_factory(db, input_limits=None, *, ablation=None):
+                seen_limits.append((input_limits, ablation))
                 return TinyModel(), Store(db), {"matrix_sha256": "fixture"}
             identity = {"fingerprint": {"fixture": True}, "location": {"fixture": True}}
             with patch("mind_news_metadata.full_pipeline.make_strategy",
@@ -419,15 +482,19 @@ class DistributedTrainingTest(unittest.TestCase):
                 options = dict(effective_batch=24, microbatch=4, replicas=2, precision="float32",
                                db_path=root, checkpoint_every=1, prefetch=2)
                 limits = {"max_history": 1}
-                complete = run_train(output_dir=root / "complete", input_limits=limits, **options)
+                complete = run_train(output_dir=root / "complete", input_limits=limits,
+                                     ablation="wo-category", **options)
                 first = run_train(output_dir=root / "resume", stop_after_updates_this_run=1,
-                                  input_limits=limits, **options)
+                                  input_limits=limits, ablation="wo-category", **options)
                 with self.assertRaisesRegex(ValueError, "input limits that differ"):
                     run_train(output_dir=root / "resume", resume=True,
                               input_limits={"max_history": 2}, **options)
+                with self.assertRaisesRegex(ValueError, "ablation that differs"):
+                    run_train(output_dir=root / "resume", resume=True, ablation="full", **options)
                 resumed = run_train(output_dir=root / "resume", resume=True, **options)
-            self.assertEqual(seen_limits, [limits] * 3)
+            self.assertEqual(seen_limits, [(limits, "wo-category")] * 3)
             self.assertEqual(resumed["input_limits"], limits)
+            self.assertEqual(resumed["ablation"], "wo-category")
             self.assertEqual(first["examples_seen_total"], 24)
             self.assertEqual(resumed["examples_seen_total"], 55)
             self.assertEqual(resumed["optimizer_iterations"], 3)

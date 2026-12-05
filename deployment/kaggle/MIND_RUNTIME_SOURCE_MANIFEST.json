@@ -57,6 +57,11 @@
       "sha256": "8ec42ba8715b7d9dfc9b7cd164450bbb8aec3e5ade45df56453a1a22036acc6b"
     },
     {
+      "bytes": 982,
+      "path": "mind_news_metadata/ablations.py",
+      "sha256": "0a2ae225811cc2ea97d1a01e20fe52dd88fd20762a4ea29e36cba1ecdf1f642d"
+    },
+    {
       "bytes": 25860,
       "path": "mind_news_metadata/batch_data.py",
       "sha256": "763f87b68be06def4691c05007b750ca1a2d17aa7714f1ed0bdc7887f4d100f8"
@@ -97,14 +102,14 @@
       "sha256": "5d99896469a6c629ec58ee90e0747004577a26dc4d0f3bbbc8f37a2bd0882741"
     },
     {
-      "bytes": 19795,
+      "bytes": 20133,
       "path": "mind_news_metadata/field_encoder.py",
-      "sha256": "a6f75f1862d9ea2207671062381bde70e2227aff5ff9c8084298e1b9fdbac8b9"
+      "sha256": "da3b70714370b255b46d5541ee1e923f9e9986d467c1576e0547be1258c81ec5"
     },
     {
-      "bytes": 67077,
+      "bytes": 69100,
       "path": "mind_news_metadata/full_pipeline.py",
-      "sha256": "0eb1cfa8c3df55fe9bb90ef23e356ffa0e337e3dd5d8d237d664dcf4ebd85070"
+      "sha256": "4df88083d98d7a38222675dd1da331c8a4595a553f8f4b0a08fc78b74465f0d7"
     },
     {
       "bytes": 6871,
@@ -112,9 +117,9 @@
       "sha256": "296c579dce48f011265b99e9d681f71a2d3ed03aabb02580907d17d7d47180b4"
     },
     {
-      "bytes": 32408,
+      "bytes": 33117,
       "path": "mind_news_metadata/prediction.py",
-      "sha256": "f483cf2ea973fe059dcfc8b4186d662eca84f8e42cfe70d7a6520d40cb0f1aec"
+      "sha256": "890c116bcf43d599d7a239d868b9b6dfafdaa5c8f2134a5c3b4f5ebec3bf87e9"
     },
     {
       "bytes": 7773,
@@ -122,9 +127,9 @@
       "sha256": "be170d3034012ee8c85826fc86432c97e581e72013b13eaed76d9e7132ece91e"
     },
     {
-      "bytes": 4196,
+      "bytes": 4640,
       "path": "mind_news_metadata/recommendation_model.py",
-      "sha256": "545d322c3c5aa5c91b6e3d08608638ea0aac708e8da71c5a7c6986ef4eaee2c1"
+      "sha256": "83ef79f0f422ed073242b6124f85724a7dd58940fbc4d2f9810b50416c1befdf"
     },
     {
       "bytes": 10760,
@@ -162,7 +167,7 @@
       "sha256": "cbdede30eae961029972d42f37cf49fb8872981c725034cbf29bb1626baa4895"
     }
   ],
-  "payload_sha256": "9b3f69b59e8bcfded83d8d63f2524b3028e214b310cd3a69fd2fe8b559ba73a9",
+  "payload_sha256": "5344ceefc8193c0660eff19a3102f2951d1deba0d951439b3ffc211bb024d455",
   "schema_version": 1,
   "upstream_commit": "f632bdf7b1136dff142835f9fe69c8ce5f8c166d",
   "variant": "mind_no_body_15field"

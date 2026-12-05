@@ -230,6 +230,26 @@ class RunnerCliTest(unittest.TestCase):
         self.assertNotEqual(invalid.returncode, 0)
         self.assertIn("divisible", invalid.stderr)
 
+    def test_ablation_train_directory_and_checkpoint_driven_evaluation(self):
+        command = [sys.executable, str(ROOT / "deployment/kaggle/runner.py"),
+                   "--prepared-root", "/not-mounted/prepared", "--dry-run"]
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary).resolve()
+            command += ["--work-root", str(work)]
+            train = subprocess.run(command + ["--mode", "train", "--ablation", "wo-news-id"],
+                                   cwd=ROOT, capture_output=True, text=True, check=True)
+            worker = json.loads(train.stdout.splitlines()[-1].split(" ", 1)[1])["command"]
+            run = work / "recommendation_runs/ablations/wo-news-id/partition-0"
+            self.assertEqual(worker[worker.index("--ablation") + 1], "wo-news-id")
+            self.assertEqual(worker[worker.index("--output-dir") + 1], str(run))
+            evaluate = subprocess.run(command + ["--mode", "evaluate", "--run-dir", str(run)],
+                                      cwd=ROOT, capture_output=True, text=True, check=True)
+            worker = json.loads(evaluate.stdout.splitlines()[-1].split(" ", 1)[1])["command"]
+            self.assertNotIn("--ablation", worker)
+            self.assertIn("--train-dids", worker)
+            self.assertEqual(worker[worker.index("--output") + 1],
+                             str(run / "metrics-dev_new_did_masked.json"))
+
     def test_prepare_dry_run_needs_no_dataset(self):
         command = [
             sys.executable,

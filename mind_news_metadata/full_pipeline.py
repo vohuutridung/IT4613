@@ -14,6 +14,7 @@ import numpy as np
 import tensorflow as tf
 from tqdm.auto import tqdm
 
+from .ablations import REMOVED_FIELDS, normalize_ablation, run_directory
 from .batch_data import connect_readonly, make_batch_store
 from .compact_data import CompactNewsBatchStore, normalize_input_limits, read_input_limits
 from .field_encoder import (TitleAbstractMetadataEncoder, load_glove_artifact,
@@ -45,6 +46,17 @@ _PRE_INPUT_LIMITS = {
     "mind_news_metadata/prediction.py":
         "77d71073f52cdbfd6aaf8b9cdd7edbc2e7bb1bedd97c58c958560dc0f6fada0b",
 }
+_PRE_ABLATIONS = {
+    "mind_news_metadata/field_encoder.py":
+        "a6f75f1862d9ea2207671062381bde70e2227aff5ff9c8084298e1b9fdbac8b9",
+    "mind_news_metadata/recommendation_model.py":
+        "545d322c3c5aa5c91b6e3d08608638ea0aac708e8da71c5a7c6986ef4eaee2c1",
+    "mind_news_metadata/full_pipeline.py":
+        "0eb1cfa8c3df55fe9bb90ef23e356ffa0e337e3dd5d8d237d664dcf4ebd85070",
+    "mind_news_metadata/prediction.py":
+        "f483cf2ea973fe059dcfc8b4186d662eca84f8e42cfe70d7a6520d40cb0f1aec",
+}
+_ABLATIONS_PATH = "mind_news_metadata/ablations.py"
 _PRE_PACKED_EVALUATION = {
     "mind_news_metadata/full_pipeline.py":
         "3c33495ede612224ddff9c8111a0bdc01ffc11b51b05342c3c8ec18e41173cd3",
@@ -72,6 +84,10 @@ def matches_pre_packed_inference(saved, current):
                 for previous in (_PRE_PACKED_EVALUATION, _PRE_PACKED_PREDICTION)))
 
 
+def pre_ablation_fingerprint(current):
+    return {**{key: value for key, value in current.items() if key != _ABLATIONS_PATH}, **_PRE_ABLATIONS}
+
+
 def _json_hash(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -87,7 +103,7 @@ def implementation_fingerprint():
              "mind_data_pipeline/config.py", "mind_news_metadata/batch_data.py",
              "mind_news_metadata/compact_data.py",
              "mind_news_metadata/training_runtime.py", "mind_news_metadata/distributed_training.py",
-             "mind_news_metadata/encoder_config.py",
+             "mind_news_metadata/encoder_config.py", _ABLATIONS_PATH,
              "mind_news_metadata/field_encoder.py", "mind_news_metadata/recommendation_model.py",
              "mind_news_metadata/recommendation_protocol.py", "mind_news_metadata/full_pipeline.py",
              "mind_news_metadata/prediction.py", "mind_news_metadata/submission_format.py",
@@ -383,7 +399,7 @@ def locked_artifacts(db_path):
     }
 
 
-def make_model(db_path=DEFAULT_DB, input_limits=None):
+def make_model(db_path=DEFAULT_DB, input_limits=None, *, ablation=None):
     input_path = Path(db_path)
     if input_limits:
         if not (input_path / "compact/compact_manifest.json").is_file():
@@ -412,7 +428,7 @@ def make_model(db_path=DEFAULT_DB, input_limits=None):
         emb / "word_glove_title_abstract_l2.manifest.json",
         vocab / "word.tsv", sizes["word"], ENCODER_CONFIG.embedding_dim)
     encoder = TitleAbstractMetadataEncoder(sizes, word_matrix=word_values,
-                                            entity_matrix=entity_values)
+                                            entity_matrix=entity_values, ablation=ablation)
     return NoBodyRecommendationModel(encoder), store, word_manifest
 
 
@@ -624,7 +640,7 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
               prefetch=EXECUTION_CONFIG.prefetch_batches,
               checkpoint_every=EXECUTION_CONFIG.checkpoint_every_updates,
               train_step_xla=TRAINING_CONFIG["train_step_xla"], allow_cpu=False,
-              input_limits=None):
+              input_limits=None, ablation=None):
     layout = batch_layout(effective_batch, microbatch, replicas)
     if precision not in ("float32", "mixed_float16"):
         raise ValueError("unsupported precision")
@@ -634,7 +650,8 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
         raise ValueError("max-updates must be positive")
     if stop_after_updates_this_run is not None and stop_after_updates_this_run < 1:
         raise ValueError("stop-after-updates-this-run must be positive")
-    out_dir = Path(output_dir or DEFAULT_OUT / "partition-{}".format(partition))
+    requested_ablation = normalize_ablation(ablation)
+    out_dir = Path(output_dir or run_directory(DEFAULT_OUT, partition, requested_ablation))
     count_path = out_dir / "partition_counts.json"
     config_path = out_dir / "run_config.json"
     input_limits = normalize_input_limits(input_limits)
@@ -647,6 +664,10 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
         if input_limits is not None and input_limits != saved_limits:
             raise ValueError("cannot resume with input limits that differ from the saved run")
         input_limits = saved_limits
+        saved_ablation = normalize_ablation(prior_config.get("ablation"))
+        if ablation is not None and requested_ablation != saved_ablation:
+            raise ValueError("cannot resume with an ablation that differs from the saved run")
+        requested_ablation = saved_ablation
     strategy = make_strategy(replicas, allow_cpu=allow_cpu)
     tf.keras.mixed_precision.set_global_policy(precision)
     tf.keras.utils.set_random_seed(seed)
@@ -658,7 +679,7 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
     database_location = input_identity["location"]
     db_path = requested_db_path.resolve(strict=True)
     with strategy.scope():
-        model, store, word_manifest = make_model(db_path, input_limits)
+        model, store, word_manifest = make_model(db_path, input_limits, ablation=requested_ablation)
         if Path(store.db_path).resolve(strict=True) != db_path:
             raise ValueError("model loader opened a different database than the fingerprinted DB")
         first = store.batch("train", limit=min(2, effective_batch))
@@ -752,12 +773,15 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
                       implementation_fingerprint=implementation_fingerprint())
     if input_limits is not None:
         run_config["input_limits"] = input_limits
+    if requested_ablation != "full":
+        run_config["ablation"] = requested_ablation
     elif resume:
-        # Preserve hashes for known full-input runs across compatible updates.
+        # Preserve the saved config hash for training-equivalent full models.
         saved = prior_config.get("implementation_fingerprint")
-        current = run_config["implementation_fingerprint"]
-        previous = {**current, **_PRE_INPUT_LIMITS}
-        if saved == previous or matches_pre_packed_inference(saved, previous):
+        pre_ablation = pre_ablation_fingerprint(run_config["implementation_fingerprint"])
+        pre_limits = {**pre_ablation, **_PRE_INPUT_LIMITS}
+        if saved == pre_ablation or (input_limits is None and (
+                saved == pre_limits or matches_pre_packed_inference(saved, pre_limits))):
             run_config["implementation_fingerprint"] = saved
     config_hash = _json_hash(run_config)
     if resume:
@@ -1016,6 +1040,7 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
               "latest_checkpoint": manager.latest_checkpoint,
               "database_location": database_location,
               "input_limits": input_limits,
+              "ablation": requested_ablation,
               "checkpoint_bytes": sum(p.stat().st_size for p in (out_dir / "checkpoints").glob("*")),
               "performance": profile,
               "resume_command": ("python -m mind_news_metadata.full_pipeline train "
@@ -1126,6 +1151,7 @@ def main():
     tr.add_argument("--stop-after-updates-this-run", type=int)
     tr.add_argument("--output-dir")
     tr.add_argument("--input-limits", help="JSON file with optional compact input limits")
+    tr.add_argument("--ablation", choices=REMOVED_FIELDS, help="single model ablation (default: full)")
     ev = sub.add_parser("evaluate")
     ev.add_argument("--run-dir", required=True); ev.add_argument("--db", default=str(DEFAULT_DB))
     ev.add_argument("--split", default="dev", choices=("dev", "test"))
@@ -1133,6 +1159,7 @@ def main():
                     choices=("dev_new_did_masked", "dev_raw", "test", "test_all_mask"))
     ev.add_argument("--train-dids"); ev.add_argument("--batch-size", type=int, default=EXECUTION_CONFIG.evaluation_batch_size)
     ev.add_argument("--max-candidates", type=int)
+    ev.add_argument("--output", type=Path, help="also save the evaluation report as JSON")
     pr = sub.add_parser("predict")
     pr.add_argument("--run-dir", required=True); pr.add_argument("--db", default=str(DEFAULT_DB))
     pr.add_argument("--split", default="test", choices=("dev", "test")); pr.add_argument("--profile")
@@ -1159,7 +1186,7 @@ def main():
                                    prefetch=a.prefetch_batches, checkpoint_every=a.checkpoint_every,
                                    train_step_xla=a.train_step_xla, allow_cpu=a.allow_cpu,
                                    input_limits=read_input_limits(a.input_limits)
-                                   if a.input_limits else None), indent=2))
+                                   if a.input_limits else None, ablation=a.ablation), indent=2))
     elif a.command == "build-membership":
         from .build_train_did_membership import build
         print(json.dumps(build(a.db, a.train_behaviors, a.output), indent=2))
@@ -1175,7 +1202,13 @@ def main():
         result["checkpoint"] = prefix
         result["run_config_sha256"] = config["config_sha256"]
         result["database_location"] = config.get("current_database_location")
-        print(json.dumps(result, indent=2))
+        result["ablation"] = normalize_ablation(config["config"].get("ablation"))
+        result["input_limits"] = config["config"].get("input_limits")
+        report = json.dumps(result, indent=2)
+        if a.output is not None:
+            a.output.parent.mkdir(parents=True, exist_ok=True)
+            a.output.write_text(report + "\n", encoding="utf-8")
+        print(report)
     elif a.command == "predict":
         from .prediction import predict
         profile = a.profile or ("test" if a.split == "test" else "dev_raw")

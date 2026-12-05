@@ -12,13 +12,14 @@ import numpy as np
 import tensorflow as tf
 from tqdm.auto import tqdm
 
+from .ablations import REMOVED_FIELDS, normalize_ablation
 from .batch_data import make_batch_store
 from .compact_data import CompactNewsBatchStore, normalize_input_limits
 from .full_pipeline import (DEFAULT_DB, ROOT, TRAINING_CONFIG, EXECUTION_CONFIG,
                             _candidate_mask, _json_hash, _to_tensors,
                             implementation_fingerprint, iter_ordered_batches,
                             locked_artifacts, make_model, matches_pre_packed_inference,
-                            _PRE_INPUT_LIMITS)
+                            pre_ablation_fingerprint, _PRE_INPUT_LIMITS)
 from .submission_format import format_impression_line, write_submission_zip
 from .training_runtime import iter_compact_scores
 
@@ -88,13 +89,17 @@ def _matches_full_input_inference(saved, current):
     return False
 
 
-def validate_inference_implementation(saved, current, *, input_limits=None):
+def validate_inference_implementation(saved, current, *, input_limits=None, ablation=None):
     if saved == current:
         return
-    if input_limits is None and (
-            _matches_full_input_inference(saved, current)
-            or _matches_full_input_inference(saved, {**current, **_PRE_INPUT_LIMITS})):
-        return
+    if normalize_ablation(ablation) == "full":
+        previous = pre_ablation_fingerprint(current)
+        if saved == previous:
+            return
+        if input_limits is None and any(_matches_full_input_inference(saved, fingerprint)
+                for fingerprint in (current, {**current, **_PRE_INPUT_LIMITS},
+                                    previous, {**previous, **_PRE_INPUT_LIMITS})):
+            return
     raise ValueError("checkpoint source code fingerprint differs from current implementation")
 
 
@@ -244,9 +249,10 @@ def load_run(run_dir, db_path=DEFAULT_DB):
         raise ValueError("checkpoint input DB/mapping/artifact fingerprint differs from current files")
     current_implementation = implementation_fingerprint()
     input_limits = normalize_input_limits(config["config"].get("input_limits"))
+    ablation = normalize_ablation(config["config"].get("ablation"))
     validate_inference_implementation(
         config["config"].get("implementation_fingerprint"), current_implementation,
-        input_limits=input_limits)
+        input_limits=input_limits, ablation=ablation)
     dynamic = {"effective_batch_size", "microbatch_size", "replicas", "precision", "train_step_xla"}
     for key, value in TRAINING_CONFIG.items():
         if key in dynamic:
@@ -255,7 +261,7 @@ def load_run(run_dir, db_path=DEFAULT_DB):
             raise ValueError("checkpoint model/protocol contract differs at {}".format(key))
     tf.keras.mixed_precision.set_global_policy(config["config"].get("precision", "float32"))
     db_path = requested_db_path.resolve(strict=True)
-    model, store, word_manifest = make_model(db_path, input_limits)
+    model, store, word_manifest = make_model(db_path, input_limits, ablation=ablation)
     if Path(store.db_path).resolve(strict=True) != db_path:
         raise ValueError("inference loader opened a different database than the fingerprinted DB")
     sample, _, _ = store.batch("dev", limit=1)
@@ -394,13 +400,17 @@ def predict(run_dir, split="test", profile="test", train_dids_path=None,
     if count != total_candidates:
         raise ValueError("prediction wrote {} candidates, expected {}".format(count, total_candidates))
     os.replace(tmp, out_path)
+    ablation = normalize_ablation(run_config["config"].get("ablation"))
+    contract = TRAINING_CONFIG if ablation == "full" else {**TRAINING_CONFIG, "ablation": ablation}
+    fields = [field for field in TRAINING_CONFIG["field_order"] if field not in REMOVED_FIELDS[ablation]]
     manifest = {"status": "LOCAL_PREDICTIONS_WRITTEN" if max_candidates is None else "PILOT_ONLY_PARTIAL_PREDICTIONS",
                 "full_split": max_candidates is None, "split": split,
                 "mask_profile": profile, "rows": count, "output": str(out_path),
                 "checkpoint_prefix": prefix, "checkpoint": checkpoint_digest(prefix),
                 "run_config_sha256": run_config["config_sha256"],
                 "input_limits": run_config["config"].get("input_limits"),
-                "model_contract_sha256": _json_hash(TRAINING_CONFIG),
+                "ablation": ablation,
+                "model_contract_sha256": _json_hash(contract),
                 "input_artifact_fingerprint": run_config["config"]["inputs"],
                 "database_location": run_config.get("current_database_location"),
                 "implementation_fingerprint": run_config["config"]["implementation_fingerprint"],
@@ -410,7 +420,7 @@ def predict(run_dir, split="test", profile="test", train_dids_path=None,
                                         "text_encoding": text_encoding,
                                         "batch_size_semantics": "global across prediction devices",
                                         "first_memory": first_memory, "last_memory": last_memory},
-                "field_order": list(TRAINING_CONFIG["field_order"]),
+                "field_order": fields,
                 "output_bytes": out_path.stat().st_size,
                 "output_sha256": file_sha256(out_path),
                 "test_metrics": "unavailable; labels are null" if split == "test" else None,

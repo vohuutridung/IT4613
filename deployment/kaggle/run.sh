@@ -32,7 +32,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
 fi
 
 mkdir -p "$WORK_ROOT"
-if [[ "$ALLOW_CPU" != "1" && "$MODE" =~ ^(train|train-ensemble|single|submit|ensemble-submit|benchmark)$ ]]; then
+if [[ "$ALLOW_CPU" != "1" && "$MODE" =~ ^(train|train-ensemble|evaluate|single|submit|ensemble-submit|benchmark)$ ]]; then
   if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L; then
     echo "No NVIDIA GPU is visible. Select a Kaggle GPU accelerator or pass --allow-cpu." >&2
     exit 1

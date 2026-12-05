@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from mind_config import CONFIG_DATA
+from mind_news_metadata.ablations import REMOVED_FIELDS, normalize_ablation, run_directory
 from mind_data_pipeline.config import (
     COMPACT_SCHEMA_VERSION, COMPACT_STORAGE_FORMAT,
 )
@@ -389,11 +390,13 @@ class Runner:
     def train(self, partition: int):
         self.use_prepared()
         self._gpu_preflight(required=self.args.replicas)
-        run_dir = self.work_root / "recommendation_runs" / ("partition-{}".format(partition))
+        run_dir = run_directory(self.work_root / "recommendation_runs", partition, self.args.ablation)
         progress_path = run_dir / "training_progress.json"
         if progress_path.is_file():
             progress = json.loads(progress_path.read_text(encoding="utf-8"))
             if progress.get("full_epoch"):
+                if normalize_ablation(progress.get("ablation")) != normalize_ablation(self.args.ablation):
+                    raise ValueError("completed run uses a different ablation; choose a new --work-root")
                 if self.args.input_limits:
                     from mind_news_metadata.compact_data import read_input_limits
                     config = json.loads((run_dir / "run_config.json").read_text(encoding="utf-8"))
@@ -419,6 +422,11 @@ class Runner:
                 source = source / run_dir.name
             if not source.is_dir() and not self.args.dry_run:
                 raise FileNotFoundError("resume run does not exist: {}".format(source))
+            if source.is_dir():
+                config = json.loads((source / "run_config.json").read_text(encoding="utf-8"))
+                saved_ablation = normalize_ablation(config["config"].get("ablation"))
+                if saved_ablation != normalize_ablation(self.args.ablation):
+                    raise ValueError(f"resume run uses --ablation {saved_ablation}")
             if run_dir.exists() and source.resolve() != run_dir.resolve():
                 raise FileExistsError(
                     "working run already exists; refusing to ignore/merge resume source: {}".format(
@@ -450,6 +458,8 @@ class Runner:
             command.append("--resume")
         if self.args.input_limits:
             command.extend(["--input-limits", self.args.input_limits])
+        if self.args.ablation is not None:
+            command.extend(["--ablation", self.args.ablation])
         if self.args.max_updates is not None:
             command.extend(["--max-updates", self.args.max_updates])
         if self.args.max_impressions is not None:
@@ -459,12 +469,31 @@ class Runner:
         self.command(command, stage="train-partition-{}".format(partition))
         return run_dir
 
+    def evaluate(self):
+        self.use_prepared()
+        run_dir = Path(self.args.run_dir[0]).expanduser().resolve()
+        profile = self.args.eval_profile
+        limit = self.args.predict_max_candidates
+        suffix = "" if limit is None else f"-smoke-{limit}"
+        output = self.args.output or run_dir / f"metrics-{profile}{suffix}.json"
+        options = []
+        if profile == "dev_new_did_masked":
+            options.extend(["--train-dids", CANONICAL_PREPARED / "membership/train_did_membership.npy"])
+        if limit is not None:
+            options.extend(["--max-candidates", limit])
+        self.module("mind_news_metadata.full_pipeline", "evaluate",
+                    "--db", CANONICAL_PREPARED, "--run-dir", run_dir,
+                    "--profile", profile, "--batch-size", self.args.predict_batch_size,
+                    "--output", Path(output).expanduser(), *options, stage="evaluate-dev")
+
     def _prediction(self, run_dir: Path, index: int):
         progress_path = run_dir / "training_progress.json"
+        variant = "full"
         if not (self.args.dry_run and self.args.hf_folder):
             if not progress_path.is_file():
                 raise FileNotFoundError("run has no training_progress.json: {}".format(run_dir))
             progress = json.loads(progress_path.read_text(encoding="utf-8"))
+            variant = normalize_ablation(progress.get("ablation"))
             if (not progress.get("full_epoch") and not self.args.allow_partial
                     and self.args.predict_max_candidates is None):
                 raise ValueError(
@@ -472,8 +501,10 @@ class Runner:
                         run_dir))
         membership = CANONICAL_PREPARED / "membership/train_did_membership.npy"
         suffix = "test-smoke" if self.args.predict_max_candidates is not None else "test"
-        output = self.work_root / "predictions" / (
-            "model-{}-{}.csv.gz".format(index, suffix))
+        output_root = self.work_root / "predictions"
+        if variant != "full":
+            output_root = output_root / "ablations" / variant
+        output = output_root / f"model-{index}-{suffix}.csv.gz"
         limit_args = []
         if self.args.predict_max_candidates is not None:
             limit_args = ["--max-candidates", self.args.predict_max_candidates]
@@ -570,10 +601,12 @@ class Runner:
                           predictions=[str(path) for path in predictions], full_split=False,
                           submission_created=False)
             return predictions
+        variant_dir = predictions[0].parent
+        suffix = f"-{variant_dir.name}" if variant_dir.parent.name == "ablations" else ""
         output = Path(self.args.output).expanduser() if self.args.output else (
             self.work_root / "submissions" / (
-                "ensemble-submission.zip" if ensemble else
-                "partition-{}-submission.zip".format(self.args.partition)))
+                f"ensemble{suffix}-submission.zip" if ensemble else
+                f"partition-{self.args.partition}{suffix}-submission.zip"))
         self.module("mind_news_metadata.full_pipeline", "submit",
                     "--inputs", *predictions,
                     "--db", CANONICAL_PREPARED,
@@ -646,6 +679,8 @@ class Runner:
             self.prepare()
         elif mode == "train":
             self.train(self.args.partition)
+        elif mode == "evaluate":
+            self.evaluate()
         elif mode == "benchmark":
             self.use_prepared()
             input_args = (["--input-limits", self.args.input_limits]
@@ -685,12 +720,15 @@ def parser():
         ROOT / "artifacts/kaggle_work")
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", required=True, choices=(
-        "prepare", "train", "train-ensemble", "submit",
+        "prepare", "train", "train-ensemble", "evaluate", "submit",
         "ensemble-submit", "single", "push-model", "benchmark"))
     ap.add_argument("--data-root")
     ap.add_argument("--prepared-root")
     ap.add_argument("--input-limits", type=lambda path: Path(path).expanduser().resolve(),
                     help="JSON configuration for optional v3 input truncation")
+    ap.add_argument("--ablation", choices=REMOVED_FIELDS, help="single model ablation (default: full)")
+    ap.add_argument("--eval-profile", choices=("dev_new_did_masked", "dev_raw"),
+                    default="dev_new_did_masked", help="DID masking for dev evaluation")
     ap.add_argument("--work-root", default=str(default_work))
     ap.add_argument("--partition", type=int, default=0, choices=PARTITIONS)
     from mind_config import EXECUTION_CONFIG, TRAINING_CONFIG
@@ -732,6 +770,10 @@ def parser():
 def main():
     ap = parser()
     args = ap.parse_args()
+    if args.ablation is not None and args.mode not in ("train", "train-ensemble", "single"):
+        ap.error("--ablation is only supported with --mode train, train-ensemble or single")
+    if args.mode == "evaluate" and len(args.run_dir) != 1:
+        ap.error("--mode evaluate requires one --run-dir")
     if args.input_limits is not None:
         if args.mode not in ("train", "train-ensemble", "single", "benchmark"):
             ap.error("--input-limits is only supported with --mode train, train-ensemble, single or benchmark")
