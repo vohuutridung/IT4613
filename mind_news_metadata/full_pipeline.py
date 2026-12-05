@@ -15,7 +15,7 @@ import tensorflow as tf
 from tqdm.auto import tqdm
 
 from .batch_data import connect_readonly, make_batch_store
-from .compact_data import CompactNewsBatchStore
+from .compact_data import CompactNewsBatchStore, normalize_input_limits, read_input_limits
 from .field_encoder import (TitleAbstractMetadataEncoder, load_glove_artifact,
                             load_pretrained_matrix, sha256_file)
 from .recommendation_model import NoBodyRecommendationModel, pointwise_bce_sum
@@ -34,6 +34,17 @@ DEFAULT_DB = (DEFAULT_PREPARED if
               else DEFAULT_PREPARED / "stage01.sqlite")
 DEFAULT_OUT = ROOT / "artifacts/recommendation_runs"
 FIELD_ORDER = TitleAbstractMetadataEncoder.FIELD_ORDER
+# These revisions have identical full-input training and inference semantics.
+_PRE_INPUT_LIMITS = {
+    "mind_news_metadata/compact_data.py":
+        "7af56b9e8cda365c87a48d9abcf281b4bbbc8dd1b07afbb08d7d941135a6c364",
+    "mind_news_metadata/field_encoder.py":
+        "c496172c023032fb393855bb00e00cd57e2e02e6cfeaf90e6ab6cb5d36d7c9d4",
+    "mind_news_metadata/full_pipeline.py":
+        "802d6dc3543ffd0ba0808a3b3c2641db7076ab66a7a0daf5393db7d6adec1a30",
+    "mind_news_metadata/prediction.py":
+        "77d71073f52cdbfd6aaf8b9cdd7edbc2e7bb1bedd97c58c958560dc0f6fada0b",
+}
 _PRE_PACKED_EVALUATION = {
     "mind_news_metadata/full_pipeline.py":
         "3c33495ede612224ddff9c8111a0bdc01ffc11b51b05342c3c8ec18e41173cd3",
@@ -372,10 +383,15 @@ def locked_artifacts(db_path):
     }
 
 
-def make_model(db_path=DEFAULT_DB):
-    store = make_batch_store(db_path)
-    sizes = store.vocab_sizes()
+def make_model(db_path=DEFAULT_DB, input_limits=None):
     input_path = Path(db_path)
+    if input_limits:
+        if not (input_path / "compact/compact_manifest.json").is_file():
+            raise ValueError("--input-limits requires a compact v3 prepared bundle")
+        store = CompactNewsBatchStore(input_path, input_limits=input_limits)
+    else:
+        store = make_batch_store(input_path)
+    sizes = store.vocab_sizes()
     prepared = (input_path.resolve(strict=True) if input_path.is_dir()
                 else ROOT / "artifacts/mind_large_prepared")
     emb = prepared / "embeddings"
@@ -607,7 +623,8 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
               replicas=TRAINING_CONFIG["replicas"], precision=TRAINING_CONFIG["precision"],
               prefetch=EXECUTION_CONFIG.prefetch_batches,
               checkpoint_every=EXECUTION_CONFIG.checkpoint_every_updates,
-              train_step_xla=TRAINING_CONFIG["train_step_xla"], allow_cpu=False):
+              train_step_xla=TRAINING_CONFIG["train_step_xla"], allow_cpu=False,
+              input_limits=None):
     layout = batch_layout(effective_batch, microbatch, replicas)
     if precision not in ("float32", "mixed_float16"):
         raise ValueError("unsupported precision")
@@ -617,6 +634,19 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
         raise ValueError("max-updates must be positive")
     if stop_after_updates_this_run is not None and stop_after_updates_this_run < 1:
         raise ValueError("stop-after-updates-this-run must be positive")
+    out_dir = Path(output_dir or DEFAULT_OUT / "partition-{}".format(partition))
+    count_path = out_dir / "partition_counts.json"
+    config_path = out_dir / "run_config.json"
+    input_limits = normalize_input_limits(input_limits)
+    if resume:
+        if not config_path.is_file():
+            raise ValueError("cannot resume: run_config.json missing")
+        prior = json.loads(config_path.read_text(encoding="utf-8"))
+        prior_config = prior.get("config", {})
+        saved_limits = normalize_input_limits(prior_config.get("input_limits"))
+        if input_limits is not None and input_limits != saved_limits:
+            raise ValueError("cannot resume with input limits that differ from the saved run")
+        input_limits = saved_limits
     strategy = make_strategy(replicas, allow_cpu=allow_cpu)
     tf.keras.mixed_precision.set_global_policy(precision)
     tf.keras.utils.set_random_seed(seed)
@@ -628,7 +658,7 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
     database_location = input_identity["location"]
     db_path = requested_db_path.resolve(strict=True)
     with strategy.scope():
-        model, store, word_manifest = make_model(db_path)
+        model, store, word_manifest = make_model(db_path, input_limits)
         if Path(store.db_path).resolve(strict=True) != db_path:
             raise ValueError("model loader opened a different database than the fingerprinted DB")
         first = store.batch("train", limit=min(2, effective_batch))
@@ -650,15 +680,7 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
         optimizer.build(model.trainable_variables)
     trainer = DistributedTrainer(strategy, model, optimizer, effective_batch, microbatch,
                                  precision=precision, xla=train_step_xla)
-    out_dir = Path(output_dir or DEFAULT_OUT / "partition-{}".format(partition))
-    count_path = out_dir / "partition_counts.json"
-    config_path = out_dir / "run_config.json"
-    prior = None
     if resume:
-        if not config_path.is_file():
-            raise ValueError("cannot resume: run_config.json missing")
-        prior = json.loads(config_path.read_text(encoding="utf-8"))
-        prior_config = prior.get("config", {})
         request = {
             "partition": int(partition), "seed": int(seed),
             "effective_batch_size": int(effective_batch), "microbatch_size": int(microbatch),
@@ -728,11 +750,15 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
                       },
                       total_optimizer_updates=total_updates,
                       implementation_fingerprint=implementation_fingerprint())
-    if resume and matches_pre_packed_inference(
-            prior_config.get("implementation_fingerprint"), run_config["implementation_fingerprint"]):
-        # Preserve the original config hash across inference-only updates.
-        # All other fields still match below.
-        run_config["implementation_fingerprint"] = prior_config["implementation_fingerprint"]
+    if input_limits is not None:
+        run_config["input_limits"] = input_limits
+    elif resume:
+        # Preserve hashes for known full-input runs across compatible updates.
+        saved = prior_config.get("implementation_fingerprint")
+        current = run_config["implementation_fingerprint"]
+        previous = {**current, **_PRE_INPUT_LIMITS}
+        if saved == previous or matches_pre_packed_inference(saved, previous):
+            run_config["implementation_fingerprint"] = saved
     config_hash = _json_hash(run_config)
     if resume:
         if prior.get("config_sha256") != config_hash or prior.get("config") != run_config:
@@ -989,6 +1015,7 @@ def run_train(partition=TRAINING_CONFIG["default_partition"], max_impressions=No
               "examples_per_second": examples / max(elapsed, 1e-9),
               "latest_checkpoint": manager.latest_checkpoint,
               "database_location": database_location,
+              "input_limits": input_limits,
               "checkpoint_bytes": sum(p.stat().st_size for p in (out_dir / "checkpoints").glob("*")),
               "performance": profile,
               "resume_command": ("python -m mind_news_metadata.full_pipeline train "
@@ -1098,6 +1125,7 @@ def main():
     tr.add_argument("--max-updates", type=int); tr.add_argument("--resume", action="store_true")
     tr.add_argument("--stop-after-updates-this-run", type=int)
     tr.add_argument("--output-dir")
+    tr.add_argument("--input-limits", help="JSON file with optional compact input limits")
     ev = sub.add_parser("evaluate")
     ev.add_argument("--run-dir", required=True); ev.add_argument("--db", default=str(DEFAULT_DB))
     ev.add_argument("--split", default="dev", choices=("dev", "test"))
@@ -1129,7 +1157,9 @@ def main():
                                    a.output_dir, a.db, a.stop_after_updates_this_run,
                                    replicas=a.replicas, precision=a.precision,
                                    prefetch=a.prefetch_batches, checkpoint_every=a.checkpoint_every,
-                                   train_step_xla=a.train_step_xla, allow_cpu=a.allow_cpu), indent=2))
+                                   train_step_xla=a.train_step_xla, allow_cpu=a.allow_cpu,
+                                   input_limits=read_input_limits(a.input_limits)
+                                   if a.input_limits else None), indent=2))
     elif a.command == "build-membership":
         from .build_train_did_membership import build
         print(json.dumps(build(a.db, a.train_behaviors, a.output), indent=2))

@@ -208,12 +208,14 @@ class RunnerCliTest(unittest.TestCase):
                    "--work-root", "/tmp/mind15-dry-train", "--dry-run"]
         default = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertNotIn("--input-limits", default.stdout)
         self.assertIn('"--batch-size", "64"', default.stdout)
         self.assertIn('"--replicas", "2"', default.stdout)
         self.assertIn('"--checkpoint-every", "250"', default.stdout)
         override = subprocess.run(command + ["--effective-batch", "2048", "--batch-size", "128",
             "--max-impressions", "1000", "--max-updates", "5",
-            "--precision", "float32", "--prefetch-batches", "0", "--train-step-xla"],
+            "--precision", "float32", "--prefetch-batches", "0", "--train-step-xla",
+            "--input-limits", "configs/input_limits_legacy.json"],
             cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(override.returncode, 0, override.stderr)
         self.assertIn('"--effective-batch", "2048"', override.stdout)
@@ -221,6 +223,8 @@ class RunnerCliTest(unittest.TestCase):
         self.assertIn('"--max-impressions", "1000"', override.stdout)
         self.assertIn('"--max-updates", "5"', override.stdout)
         self.assertIn('"--train-step-xla"', override.stdout)
+        self.assertIn('"--input-limits", "{}"'.format(ROOT / "configs/input_limits_legacy.json"),
+                      override.stdout)
         invalid = subprocess.run(command + ["--effective-batch", "1000"],
                                  cwd=ROOT, capture_output=True, text=True)
         self.assertNotEqual(invalid.returncode, 0)
@@ -585,6 +589,36 @@ class CompactStoreTest(unittest.TestCase):
             np.testing.assert_array_equal(long["text_title_word_ids"], [12] * 35 + [13, 16])
             np.testing.assert_array_equal(long["text_abstract_word_ids"], [14] * 55 + [15])
             np.testing.assert_array_equal(long["text_abstract_word_rows"], [1] * 56)
+
+            from mind_news_metadata.compact_data import read_input_limits
+            legacy = read_input_limits(ROOT / "configs/input_limits_legacy.json")
+            truncated = CompactNewsBatchStore(prepared, input_limits=legacy)
+            np.testing.assert_array_equal(truncated.history_lengths("train", impressions), [200, 0, 0])
+            dense, _, _ = truncated.batch("train", offset=2)
+            np.testing.assert_array_equal(dense["his_id"], [[3] * 200])
+            np.testing.assert_array_equal(dense["cur_title_tokens"], [[12] * 30])
+            np.testing.assert_array_equal(dense["cur_abstract_tokens"], [[14] * 50])
+            np.testing.assert_array_equal(dense["title_entities"], [list(range(2, 11))])
+            np.testing.assert_array_equal(dense["abstract_entities"], [list(range(2, 32))])
+            np.testing.assert_array_equal(dense["his_title_merge_entities"], [[35] * 50])
+            np.testing.assert_array_equal(dense["his_abstract_merge_entity_types"], [[3] * 10])
+            batches, y = bucketed_training_update(truncated, candidates, impressions, 2)
+            np.testing.assert_array_equal(y, labels)
+            short, long = batches
+            self.assertEqual(short["his_title_text_rows"].shape, (2, 1))
+            self.assertEqual(long["his_title_text_rows"].shape, (1, 50))
+            self.assertEqual(long["his_abstract_text_rows"].shape, (1, 10))
+            np.testing.assert_array_equal(long["text_title_word_ids"], [12] * 30 + [16])
+            np.testing.assert_array_equal(long["text_abstract_word_ids"], [14] * 50)
+
+            # A DID outside the branch-specific history window is not packed
+            # for that branch, even when its tokens are used by another branch.
+            partial = CompactNewsBatchStore(prepared, input_limits={"max_history_titles": 200})
+            packed = partial.batch_selection("train", np.array([0]), np.array([1]), packed_text=True)[0]
+            self.assertEqual(packed["his_title_text_rows"].shape, (1, 200))
+            self.assertEqual(packed["his_text_rows"].shape, (1, 202))
+            np.testing.assert_array_equal(packed["text_title_word_ids"], [16])
+            np.testing.assert_array_equal(packed["text_abstract_word_ids"], [14] * 55 + [15])
 
             words = prepared / "vocab/word.tsv"
             words.write_text("0\t[PAD]\n" + "".join(f"{i}\tw{i}\n" for i in range(1, 20)))

@@ -81,6 +81,13 @@ class DistributedTrainingTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fingerprint"):
                 validate_inference_implementation(incompatible, current)
 
+        from mind_news_metadata.full_pipeline import _PRE_INPUT_LIMITS, implementation_fingerprint
+        current = implementation_fingerprint()
+        full_run = {**current, **_PRE_INPUT_LIMITS}
+        validate_inference_implementation(full_run, current)
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            validate_inference_implementation(full_run, current, input_limits={"max_history": 1})
+
     def test_prediction_graph_parity_single_trace_and_memory(self):
         from test_kaggle_workflow import CompactStoreTest
         from mind_news_metadata.compact_data import CompactNewsBatchStore
@@ -324,6 +331,13 @@ class DistributedTrainingTest(unittest.TestCase):
                                  for i, j in FieldInteraction.PAIRS], axis=1)
             np.testing.assert_allclose(dense_result["pairwise_dots"], expected, rtol=2e-5, atol=2e-6)
 
+            truncated = CompactNewsBatchStore(prepared, input_limits={
+                "max_title_tokens": 1, "max_history_titles": 1, "max_history_abstracts": 2})
+            dense = truncated.batch_selection("train", *selection)[0]
+            packed = truncated.batch_selection("train", *selection, packed_text=True)[0]
+            np.testing.assert_allclose(model(packed)["stacked_fields"],
+                                       model(dense)["stacked_fields"], rtol=2e-5, atol=2e-6)
+
     def test_evaluate_reuses_packed_graph_and_keeps_metric_order(self):
         from test_kaggle_workflow import CompactStoreTest
         from mind_news_metadata.compact_data import CompactNewsBatchStore
@@ -393,7 +407,9 @@ class DistributedTrainingTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            def model_factory(db):
+            seen_limits = []
+            def model_factory(db, input_limits=None):
+                seen_limits.append(input_limits)
                 return TinyModel(), Store(db), {"matrix_sha256": "fixture"}
             identity = {"fingerprint": {"fixture": True}, "location": {"fixture": True}}
             with patch("mind_news_metadata.full_pipeline.make_strategy",
@@ -402,9 +418,16 @@ class DistributedTrainingTest(unittest.TestCase):
                     "mind_news_metadata.full_pipeline.locked_artifacts", return_value=identity):
                 options = dict(effective_batch=24, microbatch=4, replicas=2, precision="float32",
                                db_path=root, checkpoint_every=1, prefetch=2)
-                complete = run_train(output_dir=root / "complete", **options)
-                first = run_train(output_dir=root / "resume", stop_after_updates_this_run=1, **options)
+                limits = {"max_history": 1}
+                complete = run_train(output_dir=root / "complete", input_limits=limits, **options)
+                first = run_train(output_dir=root / "resume", stop_after_updates_this_run=1,
+                                  input_limits=limits, **options)
+                with self.assertRaisesRegex(ValueError, "input limits that differ"):
+                    run_train(output_dir=root / "resume", resume=True,
+                              input_limits={"max_history": 2}, **options)
                 resumed = run_train(output_dir=root / "resume", resume=True, **options)
+            self.assertEqual(seen_limits, [limits] * 3)
+            self.assertEqual(resumed["input_limits"], limits)
             self.assertEqual(first["examples_seen_total"], 24)
             self.assertEqual(resumed["examples_seen_total"], 55)
             self.assertEqual(resumed["optimizer_iterations"], 3)

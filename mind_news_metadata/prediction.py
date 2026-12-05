@@ -13,11 +13,12 @@ import tensorflow as tf
 from tqdm.auto import tqdm
 
 from .batch_data import make_batch_store
-from .compact_data import CompactNewsBatchStore
+from .compact_data import CompactNewsBatchStore, normalize_input_limits
 from .full_pipeline import (DEFAULT_DB, ROOT, TRAINING_CONFIG, EXECUTION_CONFIG,
                             _candidate_mask, _json_hash, _to_tensors,
                             implementation_fingerprint, iter_ordered_batches,
-                            locked_artifacts, make_model, matches_pre_packed_inference)
+                            locked_artifacts, make_model, matches_pre_packed_inference,
+                            _PRE_INPUT_LIMITS)
 from .submission_format import format_impression_line, write_submission_zip
 from .training_runtime import iter_compact_scores
 
@@ -61,9 +62,9 @@ _PRE_PACKED_TEXT = {
 }
 
 
-def validate_inference_implementation(saved, current):
+def _matches_full_input_inference(saved, current):
     if saved == current or matches_pre_packed_inference(saved, current):
-        return
+        return True
     path = "mind_news_metadata/prediction.py"
     if isinstance(saved, dict) and saved.get(path) in (
             _LEGACY_PREDICTION_SHA256, _GRAPH_PREDICTION_SHA256):
@@ -74,7 +75,7 @@ def validate_inference_implementation(saved, current):
         if saved.get(pipeline) == _PRE_PARALLEL_PIPELINE_SHA256:
             compatible[pipeline] = current.get(pipeline)
         if compatible == current:
-            return
+            return True
     if isinstance(saved, dict):
         # These v3 revisions share the same inference fields and weight
         # layout. The current dot-product kernel can round differently.
@@ -83,7 +84,17 @@ def validate_inference_implementation(saved, current):
                 compatible = dict(saved)
                 compatible.update({path: current.get(path) for path in previous})
                 if compatible == current:
-                    return
+                    return True
+    return False
+
+
+def validate_inference_implementation(saved, current, *, input_limits=None):
+    if saved == current:
+        return
+    if input_limits is None and (
+            _matches_full_input_inference(saved, current)
+            or _matches_full_input_inference(saved, {**current, **_PRE_INPUT_LIMITS})):
+        return
     raise ValueError("checkpoint source code fingerprint differs from current implementation")
 
 
@@ -232,8 +243,10 @@ def load_run(run_dir, db_path=DEFAULT_DB):
     if config.get("config", {}).get("inputs") != current_inputs:
         raise ValueError("checkpoint input DB/mapping/artifact fingerprint differs from current files")
     current_implementation = implementation_fingerprint()
+    input_limits = normalize_input_limits(config["config"].get("input_limits"))
     validate_inference_implementation(
-        config.get("config", {}).get("implementation_fingerprint"), current_implementation)
+        config["config"].get("implementation_fingerprint"), current_implementation,
+        input_limits=input_limits)
     dynamic = {"effective_batch_size", "microbatch_size", "replicas", "precision", "train_step_xla"}
     for key, value in TRAINING_CONFIG.items():
         if key in dynamic:
@@ -242,7 +255,7 @@ def load_run(run_dir, db_path=DEFAULT_DB):
             raise ValueError("checkpoint model/protocol contract differs at {}".format(key))
     tf.keras.mixed_precision.set_global_policy(config["config"].get("precision", "float32"))
     db_path = requested_db_path.resolve(strict=True)
-    model, store, word_manifest = make_model(db_path)
+    model, store, word_manifest = make_model(db_path, input_limits)
     if Path(store.db_path).resolve(strict=True) != db_path:
         raise ValueError("inference loader opened a different database than the fingerprinted DB")
     sample, _, _ = store.batch("dev", limit=1)
@@ -386,6 +399,7 @@ def predict(run_dir, split="test", profile="test", train_dids_path=None,
                 "mask_profile": profile, "rows": count, "output": str(out_path),
                 "checkpoint_prefix": prefix, "checkpoint": checkpoint_digest(prefix),
                 "run_config_sha256": run_config["config_sha256"],
+                "input_limits": run_config["config"].get("input_limits"),
                 "model_contract_sha256": _json_hash(TRAINING_CONFIG),
                 "input_artifact_fingerprint": run_config["config"]["inputs"],
                 "database_location": run_config.get("current_database_location"),

@@ -183,7 +183,8 @@ class TitleAbstractMetadataEncoder(tf.keras.Model):
         rows = f["text_" + name + "_word_rows"]
         news, present = self.text_pool[name].pool_packed(values, rows, tf.shape(f["text_news"])[0])
         current = tf.gather(news, f["cur_text_rows"])
-        history_rows = f["his_text_rows"]
+        branch_history = f"his_{name}_text_rows"
+        history_rows = f[branch_history] if branch_history in f else f["his_text_rows"]
         history = self.text_din[name](
             current, tf.gather(news, history_rows), tf.gather(present, history_rows))
         return current, history

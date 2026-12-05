@@ -14,6 +14,34 @@ from .batch_data import (
     UNK_ID,
 )
 
+_BRANCHES = ("title", "abstract")
+_INPUT_LIMIT_KEYS = {"max_history"} | {
+    key for branch in _BRANCHES for key in (
+        f"max_{branch}_tokens", f"max_history_{branch}s",
+        f"max_{branch}_entities", f"max_history_{branch}_entities_per_news")
+}
+
+
+def normalize_input_limits(limits):
+    if limits is None:
+        return None
+    if not isinstance(limits, dict):
+        raise ValueError("input limits must be a JSON object")
+    for key, value in limits.items():
+        if key not in _INPUT_LIMIT_KEYS:
+            raise ValueError(f"unknown input limit: {key}")
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{key} must be a positive integer")
+    return dict(limits) or None
+
+
+def read_input_limits(path):
+    return normalize_input_limits(json.loads(Path(path).expanduser().read_text(encoding="utf-8")))
+
+
+def _limit_lengths(lengths, limit):
+    return lengths if limit is None else np.minimum(lengths, limit)
+
 
 def _read_binary(path, dtype, count):
     if count == 0 and path.stat().st_size == 0:
@@ -31,10 +59,10 @@ def load_news_sequences(root, field, item_width=1):
     return spans, values if item_width == 1 else values.reshape(count, item_width)
 
 
-def _pad_news_tokens(spans, tokens, dids):
+def _pad_news_tokens(spans, tokens, dids, limit=None):
     unique, inverse = np.unique(dids, return_inverse=True)
     starts, stops = spans[unique].T
-    lengths = stops - starts
+    lengths = _limit_lengths(stops - starts, limit)
     positions = np.arange(max(1, int(lengths.max(initial=0))))
     padded = np.full((len(unique), len(positions)), PAD_ID, dtype=np.int32)
     rows, cols = np.nonzero(positions < lengths[:, None])
@@ -42,9 +70,9 @@ def _pad_news_tokens(spans, tokens, dids):
     return padded[inverse.reshape(dids.shape)]
 
 
-def _pack_news_tokens(spans, tokens, news):
+def _pack_news_tokens(spans, tokens, news, limit=None):
     starts, stops = spans[news].T
-    lengths = stops - starts
+    lengths = _limit_lengths(stops - starts, limit)
     offsets = np.cumsum(lengths) - lengths
     indices = np.arange(int(lengths.sum())) + np.repeat(starts - offsets, lengths)
     words = tokens[indices]
@@ -53,10 +81,10 @@ def _pack_news_tokens(spans, tokens, news):
     return words[present], rows[present]
 
 
-def _merge_news_entities(spans, pairs, dids):
+def _merge_news_entities(spans, pairs, dids, limit=None):
     """Flatten each row's entity/type pairs in news order, then pad the batch."""
     starts, stops = np.moveaxis(spans[dids], -1, 0)
-    lengths = stops - starts
+    lengths = _limit_lengths(stops - starts, limit)
     row_lengths = lengths.sum(axis=1)
     width = max(1, int(row_lengths.max(initial=0)))
     padded = np.full((len(dids), width, 2), PAD_ID, dtype=np.int32)
@@ -70,7 +98,7 @@ def _merge_news_entities(spans, pairs, dids):
 
 
 class CompactNewsBatchStore:
-    def __init__(self, prepared_root, **_):
+    def __init__(self, prepared_root, *, input_limits=None, **_):
         self.root = Path(prepared_root).resolve(strict=True)
         self.db_path = str(self.root)
         compact = self.root / "compact"
@@ -82,6 +110,20 @@ class CompactNewsBatchStore:
         self.layout = json.loads(
             (compact / "layout.json").read_text(encoding="utf-8"))
         self.compact = compact
+        limits = normalize_input_limits(input_limits) or {}
+        self._history_limit = limits.get("max_history")
+        self._history_text_limits = {branch: limits.get(f"max_history_{branch}s")
+                                     for branch in _BRANCHES}
+        history_limits = tuple(self._history_text_limits.values())
+        self._packed_history_limit = max(history_limits) if None not in history_limits else None
+        self._token_limits = {branch: limits.get(f"max_{branch}_tokens") for branch in _BRANCHES}
+        self._entity_limits = {branch: limits.get(f"max_{branch}_entities") for branch in _BRANCHES}
+        self._history_entity_limits = {}
+        for branch in _BRANCHES:
+            caps = (self._entity_limits[branch],
+                    limits.get(f"max_history_{branch}_entities_per_news"))
+            self._history_entity_limits[branch] = min(
+                (cap for cap in caps if cap is not None), default=None)
         self._behaviors = {}
         self._load_news()
         self._load_did_tokens()
@@ -94,9 +136,9 @@ class CompactNewsBatchStore:
             for name in names
         }
         self.text = {branch: load_news_sequences(root, branch)
-                     for branch in ("title", "abstract")}
+                     for branch in _BRANCHES}
         self.entities = {branch: load_news_sequences(root, branch + "_entities", item_width=2)
-                         for branch in ("title", "abstract")}
+                         for branch in _BRANCHES}
 
     def _load_did_tokens(self):
         tokens = []
@@ -285,7 +327,8 @@ class CompactNewsBatchStore:
 
     def history_lengths(self, split, impression_indices):
         offsets = self._split(split)["history_offsets"]
-        return offsets[impression_indices + 1] - offsets[impression_indices]
+        return _limit_lengths(offsets[impression_indices + 1] - offsets[impression_indices],
+                              self._history_limit)
 
     def candidate_cursor(self, split, candidate_index, impression_index):
         """Get the checkpoint key without building training features."""
@@ -325,6 +368,7 @@ class CompactNewsBatchStore:
         unique, inverse = np.unique(impression_indices, return_inverse=True)
         starts = np.asarray(data["history_offsets"][unique])
         lengths = np.asarray(data["history_offsets"][unique + 1]) - starts
+        lengths = _limit_lengths(lengths, self._history_limit)
         width = max(1, int(lengths.max()))
         positions = np.arange(width)
         history = np.full((len(unique), width), PAD_ID, dtype=np.int32)
@@ -342,26 +386,43 @@ class CompactNewsBatchStore:
         history_dids = np.where(present, safe_history, PAD_ID)
         if packed_text:
             # Include row zero for missing news and padded history slots.
+            text_history_dids = history_dids[:, :self._packed_history_limit]
             news, text_rows = np.unique(
-                np.concatenate((current_dids, history_dids.ravel(), [PAD_ID])),
+                np.concatenate((current_dids, text_history_dids.ravel(), [PAD_ID])),
                 return_inverse=True)
             f["text_news"] = news.astype(np.int32)
-            f["cur_text_rows"] = text_rows[:count].astype(np.int32)
-            f["his_text_rows"] = text_rows[count:-1].reshape(history_dids.shape)[inverse].astype(np.int32)
-        for branch in ("title", "abstract"):
+            current_rows = text_rows[:count].astype(np.int32)
+            history_rows = text_rows[count:-1].reshape(text_history_dids.shape)
+            f["cur_text_rows"] = current_rows
+            if None in self._history_text_limits.values():
+                f["his_text_rows"] = history_rows[inverse].astype(np.int32)
+        for branch in _BRANCHES:
+            history_limit = self._history_text_limits[branch]
+            token_limit = self._token_limits[branch]
+            branch_history = history_dids[:, :history_limit]
             spans, tokens = self.text[branch]
             if packed_text:
-                words, rows = _pack_news_tokens(spans, tokens, news)
+                branch_rows = history_rows[:, :history_limit]
+                if history_limit is not None:
+                    f[f"his_{branch}_text_rows"] = branch_rows[inverse].astype(np.int32)
+                if history_limit == self._packed_history_limit:
+                    words, rows = _pack_news_tokens(spans, tokens, news, token_limit)
+                else:
+                    used_rows = np.unique(np.concatenate((current_rows, branch_rows.ravel())))
+                    words, rows = _pack_news_tokens(spans, tokens, news[used_rows], token_limit)
+                    rows = used_rows[rows].astype(np.int32)
                 f["text_" + branch + "_word_ids"] = words
                 f["text_" + branch + "_word_rows"] = rows
             else:
                 f["cur_" + branch + "_tokens"] = _pad_news_tokens(
-                    spans, tokens, current_dids)
+                    spans, tokens, current_dids, token_limit)
                 f["his_" + branch + "_tokens"] = _pad_news_tokens(
-                    spans, tokens, history_dids)[inverse]
+                    spans, tokens, branch_history, token_limit)[inverse]
             spans, pairs = self.entities[branch]
-            current = _merge_news_entities(spans, pairs, current_dids[:, None])
-            merged = _merge_news_entities(spans, pairs, history_dids)[inverse]
+            current = _merge_news_entities(spans, pairs, current_dids[:, None],
+                                           self._entity_limits[branch])
+            merged = _merge_news_entities(spans, pairs, branch_history,
+                                          self._history_entity_limits[branch])[inverse]
             f[branch + "_entities"], f[branch + "_entity_types"] = current[:, :, 0], current[:, :, 1]
             f["his_" + branch + "_merge_entities"] = merged[:, :, 0]
             f["his_" + branch + "_merge_entity_types"] = merged[:, :, 1]

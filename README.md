@@ -109,6 +109,28 @@ bash deployment/kaggle/run.sh \
   --work-root /kaggle/working/mind15
 ```
 
+### So sánh thời gian train giữa truncated và full
+
+Dùng cùng prepared bundle v3, GPU và các tham số train cho cả hai run.
+Truyền `--input-limits configs/input_limits_legacy.json` để lấy giới hạn cũ
+của token, history và entity. Bỏ cờ này khi bắt đầu run full. Dùng
+`--work-root` riêng cho mỗi run.
+
+```bash
+bash deployment/kaggle/run.sh \
+  --mode train \
+  --prepared-root /kaggle/input/CHANGE_ME_PREPARED/prepared \
+  --partition 0 \
+  --input-limits configs/input_limits_legacy.json \
+  --work-root /kaggle/working/mind15-truncated
+```
+
+Các giới hạn là số nguyên dương. Có thể bỏ từng trường khỏi JSON để dùng
+toàn bộ dữ liệu của trường đó. Cờ này cũng dùng được với `train-ensemble`,
+`single` và `benchmark`. Resume, evaluate, submit và ensemble-submit đọc cấu
+hình đã lưu cùng checkpoint. So sánh `elapsed_seconds` trong
+`recommendation_runs/partition-0/training_progress.json` cho phần train.
+
 ### 4. Resume
 
 ```bash

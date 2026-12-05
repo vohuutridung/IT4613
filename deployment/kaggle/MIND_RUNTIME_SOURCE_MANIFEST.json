@@ -12,6 +12,11 @@
   ],
   "files": [
     {
+      "bytes": 288,
+      "path": "configs/input_limits_legacy.json",
+      "sha256": "dd2c72e85798f20b6b9144245332218608e193a1decd4f9bc4feada60b01e6a2"
+    },
+    {
       "bytes": 8297,
       "path": "configs/mind_no_body_15field.json",
       "sha256": "da20b4180b22f4bea083969c8805e2fabe4facda4be3f59a6c0e8e0855455004"
@@ -67,9 +72,9 @@
       "sha256": "0b8d9f3f2aba2a7e972ac5cb227afd8b4ac8aac746e2d2a17feb9c6e86eaf59c"
     },
     {
-      "bytes": 18953,
+      "bytes": 22220,
       "path": "mind_news_metadata/compact_data.py",
-      "sha256": "7af56b9e8cda365c87a48d9abcf281b4bbbc8dd1b07afbb08d7d941135a6c364"
+      "sha256": "4548a70502fec1fba22f1482903b5580c11a723aac2d1e269f446ffd6e2bb362"
     },
     {
       "bytes": 5775,
@@ -92,14 +97,14 @@
       "sha256": "5d99896469a6c629ec58ee90e0747004577a26dc4d0f3bbbc8f37a2bd0882741"
     },
     {
-      "bytes": 19700,
+      "bytes": 19795,
       "path": "mind_news_metadata/field_encoder.py",
-      "sha256": "c496172c023032fb393855bb00e00cd57e2e02e6cfeaf90e6ab6cb5d36d7c9d4"
+      "sha256": "a6f75f1862d9ea2207671062381bde70e2227aff5ff9c8084298e1b9fdbac8b9"
     },
     {
-      "bytes": 65378,
+      "bytes": 67077,
       "path": "mind_news_metadata/full_pipeline.py",
-      "sha256": "802d6dc3543ffd0ba0808a3b3c2641db7076ab66a7a0daf5393db7d6adec1a30"
+      "sha256": "0eb1cfa8c3df55fe9bb90ef23e356ffa0e337e3dd5d8d237d664dcf4ebd85070"
     },
     {
       "bytes": 6871,
@@ -107,9 +112,9 @@
       "sha256": "296c579dce48f011265b99e9d681f71a2d3ed03aabb02580907d17d7d47180b4"
     },
     {
-      "bytes": 31800,
+      "bytes": 32408,
       "path": "mind_news_metadata/prediction.py",
-      "sha256": "77d71073f52cdbfd6aaf8b9cdd7edbc2e7bb1bedd97c58c958560dc0f6fada0b"
+      "sha256": "f483cf2ea973fe059dcfc8b4186d662eca84f8e42cfe70d7a6520d40cb0f1aec"
     },
     {
       "bytes": 7773,
@@ -157,7 +162,7 @@
       "sha256": "cbdede30eae961029972d42f37cf49fb8872981c725034cbf29bb1626baa4895"
     }
   ],
-  "payload_sha256": "368efcf4cb2a52c3d299850d45986c7e28150940d38b983d2fe675f91d7584aa",
+  "payload_sha256": "9b3f69b59e8bcfded83d8d63f2524b3028e214b310cd3a69fd2fe8b559ba73a9",
   "schema_version": 1,
   "upstream_commit": "f632bdf7b1136dff142835f9fe69c8ce5f8c166d",
   "variant": "mind_no_body_15field"

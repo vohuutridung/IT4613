@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--prepared-root", required=True)
+    ap.add_argument("--input-limits", type=lambda path: Path(path).expanduser().resolve())
     ap.add_argument("--work-root", required=True)
     ap.add_argument("--effective-batch", type=int, default=1024)
     ap.add_argument("--batch-size", type=int, default=64)
@@ -49,6 +50,8 @@ def main():
                    "--checkpoint-every", str(args.checkpoint_every),
                    "--stop-after-updates-this-run", str(args.updates),
                    "--train-step-xla" if xla else "--no-train-step-xla"]
+        if args.input_limits:
+            command.extend(["--input-limits", str(args.input_limits)])
         print("Benchmark: " + name, flush=True)
         result = subprocess.run(command, cwd=ROOT)
         row = {"case": name, "precision": precision, "xla": xla,

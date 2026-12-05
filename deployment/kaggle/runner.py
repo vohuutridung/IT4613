@@ -394,6 +394,11 @@ class Runner:
         if progress_path.is_file():
             progress = json.loads(progress_path.read_text(encoding="utf-8"))
             if progress.get("full_epoch"):
+                if self.args.input_limits:
+                    from mind_news_metadata.compact_data import read_input_limits
+                    config = json.loads((run_dir / "run_config.json").read_text(encoding="utf-8"))
+                    if read_input_limits(self.args.input_limits) != config["config"].get("input_limits"):
+                        raise ValueError("completed run uses different input limits; choose a new --work-root")
                 self.log.emit("SKIP", stage="train", partition=partition,
                               reason="full epoch already complete")
                 return run_dir
@@ -443,6 +448,8 @@ class Runner:
             command.append("--allow-cpu")
         if resume:
             command.append("--resume")
+        if self.args.input_limits:
+            command.extend(["--input-limits", self.args.input_limits])
         if self.args.max_updates is not None:
             command.extend(["--max-updates", self.args.max_updates])
         if self.args.max_impressions is not None:
@@ -641,6 +648,8 @@ class Runner:
             self.train(self.args.partition)
         elif mode == "benchmark":
             self.use_prepared()
+            input_args = (["--input-limits", self.args.input_limits]
+                          if self.args.input_limits else [])
             self.command([
                 self.python, ROOT / "scripts/benchmark_training.py",
                 "--prepared-root", CANONICAL_PREPARED,
@@ -649,7 +658,8 @@ class Runner:
                 "--batch-size", self.args.microbatch, "--replicas", self.args.replicas,
                 "--updates", self.args.benchmark_updates, "--partition", self.args.partition,
                 "--seed", self.args.seed, "--prefetch-batches", self.args.prefetch_batches,
-                "--checkpoint-every", self.args.checkpoint_every], stage="benchmark-training")
+                "--checkpoint-every", self.args.checkpoint_every, *input_args],
+                stage="benchmark-training")
         elif mode == "train-ensemble":
             for partition in PARTITIONS:
                 self.train(partition)
@@ -679,6 +689,8 @@ def parser():
         "ensemble-submit", "single", "push-model", "benchmark"))
     ap.add_argument("--data-root")
     ap.add_argument("--prepared-root")
+    ap.add_argument("--input-limits", type=lambda path: Path(path).expanduser().resolve(),
+                    help="JSON configuration for optional v3 input truncation")
     ap.add_argument("--work-root", default=str(default_work))
     ap.add_argument("--partition", type=int, default=0, choices=PARTITIONS)
     from mind_config import EXECUTION_CONFIG, TRAINING_CONFIG
@@ -720,6 +732,14 @@ def parser():
 def main():
     ap = parser()
     args = ap.parse_args()
+    if args.input_limits is not None:
+        if args.mode not in ("train", "train-ensemble", "single", "benchmark"):
+            ap.error("--input-limits is only supported with --mode train, train-ensemble, single or benchmark")
+        from mind_news_metadata.compact_data import read_input_limits
+        try:
+            read_input_limits(args.input_limits)
+        except (OSError, ValueError) as exc:
+            ap.error(f"--input-limits: {exc}")
     if args.hf_folder is not None and args.mode not in (*SUBMIT_MODES, "push-model"):
         ap.error("--hf-folder is only supported with --mode submit, ensemble-submit or push-model")
     if args.mode in SUBMIT_MODES and args.hf_folder is not None:

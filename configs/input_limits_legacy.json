@@ -1,0 +1,11 @@
+{
+  "max_title_tokens": 30,
+  "max_abstract_tokens": 50,
+  "max_history": 200,
+  "max_history_titles": 50,
+  "max_history_abstracts": 10,
+  "max_title_entities": 9,
+  "max_abstract_entities": 30,
+  "max_history_title_entities_per_news": 2,
+  "max_history_abstract_entities_per_news": 2
+}
