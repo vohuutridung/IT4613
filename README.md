@@ -266,6 +266,32 @@ bash deployment/kaggle/run.sh \
 Runner lấy checkpoint mới nhất của mỗi partition từ cùng một revision,
 predict lần lượt rồi gộp kết quả thành `submissions/ensemble-submission.zip`.
 
+### Tạo ZIP Codabench từ prediction test đã lưu
+
+Chạy cell sau từ thư mục gốc của repo trên Kaggle với Accelerator `None`
+và Internet bật. Nạp `HF_TOKEN` nếu repo Hugging Face là private. Script dùng
+năm file `model-{0..4}-test.csv.gz` và năm manifest đã lưu trên Hugging Face.
+
+```bash
+%%bash
+set -euo pipefail
+
+python -m pip install huggingface_hub pandas numpy
+
+python -u scripts/ensemble_analysis.py \
+  --hf-repo vohuutridung/IT4613-HGY \
+  --hf-folder pred_tf0412 \
+  --cache-dir /kaggle/temp/mind15-predictions \
+  --output-dir /kaggle/working/mind15-submissions \
+  2>&1 | tee /kaggle/working/ensemble-analysis.log
+```
+
+Thư mục `mind15-submissions` chứa 5 ZIP single-model và 26 ZIP ensemble,
+mỗi ZIP chứa một `prediction.txt`. Ví dụ, `p0-p2.zip` xếp hạng theo trung bình
+xác suất của partition 0 và 2. Script kiểm tra checksum và thứ tự candidate,
+rồi tạo tất cả tổ hợp qua một lượt đọc CSV. Khi đã tải đủ file về máy,
+dùng `--prediction-dir` trỏ vào thư mục chứa các prediction và manifest.
+
 ## Mode và tham số
 
 Các mode:
