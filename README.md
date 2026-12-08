@@ -292,6 +292,75 @@ xác suất của partition 0 và 2. Script kiểm tra checksum và thứ tự c
 rồi tạo tất cả tổ hợp qua một lượt đọc CSV. Khi đã tải đủ file về máy,
 dùng `--prediction-dir` trỏ vào thư mục chứa các prediction và manifest.
 
+### Phân tích cold-start và độ dài lịch sử (E0–E5)
+
+Dùng cùng phiên bản repo và cùng `prepared_v3` trong mọi notebook. E0 đọc
+train, dev và test. E1–E5 dùng dev có nhãn. Khi predict, News ID của candidate
+và User ID vắng trong train được map về UNK. Nhóm warm/cold được xác định trước
+khi mask. Train News ID gồm cả tin từng xuất hiện trong candidate và lịch sử train.
+
+#### Chạy song song trên Kaggle
+
+Attach `prepared_v3` vào mỗi notebook và bật Internet cho các notebook GPU để
+clone repo và tải checkpoint. Thư mục clone có thể nằm trong `/kaggle/temp`.
+Nạp `HF_TOKEN` từ Kaggle Secrets nếu checkpoint HF là private.
+
+Chọn **GPU T4 × 2** cho ba notebook predict. Từ thư mục gốc của repo, chạy đúng
+một dòng tương ứng trong mỗi notebook. Ba notebook có thể chạy độc lập.
+
+```bash
+# Notebook GPU 1
+python -u deployment/kaggle/cold_start.py predict --shards 3 --part 1
+
+# Notebook GPU 2
+python -u deployment/kaggle/cold_start.py predict --shards 3 --part 2
+
+# Notebook GPU 3
+python -u deployment/kaggle/cold_start.py predict --shards 3 --part 3
+```
+
+Mỗi notebook chạy cả base và các cấu hình E4 của model được giao, dùng hai T4
+với global batch 2048. Checkpoint Full mặc định ở `tf_0412/partition-0`. Nếu
+checkpoint nằm ở thư mục khác, truyền `--full-folder <thư-mục-HF>` cho part
+chứa Full. Để cố định revision HF, truyền cùng `--hf-revision <commit>` trong
+mọi notebook GPU. Có thể truyền `--run-root <recommendation_runs>` để dùng
+checkpoint local.
+
+Lưu outputs của các notebook GPU khi script in `[PART COMPLETE]`. Tại
+notebook CPU, attach `prepared_v3` cùng các outputs này làm Input và chạy:
+
+```bash
+python -u deployment/kaggle/cold_start.py analyze --shards 3
+```
+
+Script tìm các part đã hoàn tất dưới `/kaggle/input`. Nếu đã lưu score theo cấu
+trúc riêng, truyền `--reuse-dir <thư-mục-chứa-scores>` cho từng nguồn. Analyze
+tự chạy E0 nếu chưa có. Có thể chạy riêng `python -u deployment/kaggle/cold_start.py stats`
+trong lúc chờ GPU. Dùng `--allow-incomplete` để xem kết quả tạm khi còn thiếu part.
+
+- Nếu có 5 notebook GPU, đổi `--shards 3` thành `--shards 5` ở mọi lệnh predict
+  và analyze, với `--part 1` đến `--part 5`. Xem cách chia bằng lệnh
+  `python deployment/kaggle/cold_start.py plan --shards 5`.
+- E4 mặc định dùng cùng một mẫu cố định 20.000 impression. Để chọn toàn bộ dev
+  cho E4, thêm `--history-impressions 0` ở cả predict và analyze. Giữ nguyên
+  seed, bộ dữ liệu và tùy chọn lấy mẫu giữa các notebook.
+- Rerun cùng part để tái sử dụng score đã hoàn tất. Nếu đổi session, attach
+  output cũ. Với part chưa hoàn tất, đưa đường dẫn chứa `scores/` vào
+  `--reuse-dir`. Script gom score tái sử dụng vào output part mới.
+- Nếu chỉ dùng một notebook GPU, chạy
+  `python -u deployment/kaggle/cold_start.py all` để thực hiện đủ E0–E5.
+
+Outputs nằm trong `/kaggle/working/it4613-cold-start`. Mỗi `part-XX-of-YY` có
+score, manifest, `predict.log` và `pipeline-events.jsonl`. Thư mục `report`
+có `metrics.json`, CSV từng thực nghiệm, `E5-auc-drop.csv` và `timings.csv`.
+
+Metric dùng rank như [MIND evaluate.py](https://github.com/msnews/MIND/blob/master/evaluate.py)
+và lấy trung bình theo impression có đủ click và không click. Khi bằng
+điểm, thứ tự candidate gốc xác định rank như bước submit. E1 và E5 lọc rồi xếp
+hạng trong nhóm, nên CSV báo cả số impression hợp lệ và số mẫu bị loại.
+Metric dùng thang 0–1, cột có hậu tố `_pp` dùng điểm phần trăm.
+
+
 ## Mode và tham số
 
 Các mode:

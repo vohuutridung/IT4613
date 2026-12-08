@@ -32,6 +32,8 @@ GLOVE_COMMIT = "52f7dbc512be3f72e9c11e7cbb19dfdfa4651e9c"
 DEFAULT_HF_REPO = "vohuutridung/IT4613-HGY"
 PARTITIONS = range(5)
 SUBMIT_MODES = ("submit", "ensemble-submit")
+COLD_PREDICT_MODE = "cold-start-predict"
+COLD_HISTORY_MODELS = ("full", "wo-user-id", "wo-din", "wo-pairwise")
 DEFAULT_PREDICT_BATCH_SIZE = 128
 SPLITS = ("train", "dev", "test")
 
@@ -80,10 +82,10 @@ class EventLog:
             yield
         except Exception as exc:
             self.emit("FAILED", stage=name, elapsed_seconds=round(
-                time.monotonic() - started, 3), error=repr(exc))
+                time.monotonic() - started, 3), error=repr(exc), **fields)
             raise
         self.emit("DONE", stage=name, elapsed_seconds=round(
-            time.monotonic() - started, 3))
+            time.monotonic() - started, 3), **fields)
 
 
 class Runner:
@@ -520,13 +522,21 @@ class Runner:
         return output
 
     def _download_models(self, ensemble=False):
-        folder = PurePosixPath(self.args.hf_folder)
+        folder = self._hf_run_folder(self.args.hf_folder)
+        folders = [folder / "partition-{}".format(i) for i in PARTITIONS] if ensemble else [folder]
+        return self._download_model_folders(folders)
+
+    @staticmethod
+    def _hf_run_folder(value):
+        folder = PurePosixPath(value)
         if (folder.is_absolute() or ".." in folder.parts or str(folder) == "."
                 or any(char in str(folder) for char in "*?[]")):
-            raise ValueError("--hf-folder must be a safe relative repository path")
-        folders = [folder / "partition-{}".format(i) for i in PARTITIONS] if ensemble else [folder]
+            raise ValueError("Hugging Face folders must be safe relative repository paths")
+        return folder
+
+    def _download_model_folders(self, folders):
         cache_dir = self.work_root / "hf-cache"
-        source = {"repo": self.args.hf_repo, "folder": str(folder),
+        source = {"repo": self.args.hf_repo, "folders": [str(folder) for folder in folders],
                   "revision": self.args.hf_revision}
         if self.args.dry_run:
             for run_folder in folders:
@@ -582,6 +592,35 @@ class Runner:
                               revision=revision, checkpoint=str(prefix))
                 run_dirs.append(run_dir)
             return run_dirs
+
+    def cold_start_predict(self):
+        self.use_prepared()
+        self._gpu_preflight(required=self.args.predict_replicas)
+        output = Path(self.args.output or self.work_root / "cold-start").expanduser().resolve()
+        variants = self.args.cold_variant or (
+            COLD_HISTORY_MODELS if self.args.cold_phase == "history" else tuple(REMOVED_FIELDS))
+        if self.args.hf_folder:
+            parent = self._hf_run_folder(self.args.hf_folder)
+            full = self._hf_run_folder(self.args.cold_full_hf_folder
+                                       or str(parent.parent / f"partition-{self.args.partition}"))
+            folders = [full if v == "full" else parent / v / f"partition-{self.args.partition}"
+                       for v in variants]
+            run_dirs = self._download_model_folders(folders)
+        else:
+            run_root = Path(self.args.cold_run_root or self.work_root / "recommendation_runs").expanduser()
+            run_dirs = [run_directory(run_root, self.args.partition, v) for v in variants]
+        options = [item for path in self.args.cold_reuse_dir for item in ("--reuse-dir", path)]
+        if self.args.cold_history_caps is not None:
+            options += ["--history-caps", *self.args.cold_history_caps]
+        for variant, run_dir in zip(variants, run_dirs):
+            self.module("mind_news_metadata.cold_start_inference",
+                        "--prepared-root", CANONICAL_PREPARED, "--run-dir", run_dir,
+                        "--model", variant, "--output-dir", output, "--phase", self.args.cold_phase,
+                        "--batch-size", self.args.predict_batch_size, "--replicas", self.args.predict_replicas,
+                        "--seed", self.args.seed, "--dev-impressions", self.args.cold_dev_impressions,
+                        "--history-impressions", self.args.cold_history_impressions,
+                        "--history-min-length", self.args.cold_history_min_length, *options,
+                        stage=f"cold-start-{self.args.cold_phase}-{variant}")
 
     def submit(self, run_dirs, ensemble=False):
         self.use_prepared()
@@ -681,6 +720,8 @@ class Runner:
             self.train(self.args.partition)
         elif mode == "evaluate":
             self.evaluate()
+        elif mode == COLD_PREDICT_MODE:
+            self.cold_start_predict()
         elif mode == "benchmark":
             self.use_prepared()
             input_args = (["--input-limits", self.args.input_limits]
@@ -721,7 +762,7 @@ def parser():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", required=True, choices=(
         "prepare", "train", "train-ensemble", "evaluate", "submit",
-        "ensemble-submit", "single", "push-model", "benchmark"))
+        "ensemble-submit", "single", "push-model", "benchmark", COLD_PREDICT_MODE))
     ap.add_argument("--data-root")
     ap.add_argument("--prepared-root")
     ap.add_argument("--input-limits", type=lambda path: Path(path).expanduser().resolve(),
@@ -758,9 +799,20 @@ def parser():
     ap.add_argument("--output")
     ap.add_argument("--hf-repo", default=DEFAULT_HF_REPO)
     ap.add_argument("--hf-folder",
-                    help="Hugging Face run folder, or parent of partition-0..4 for ensemble-submit")
+                    help="HF run folder; partition parent for ensemble-submit; ablation parent for cold-start-predict")
     ap.add_argument("--hf-revision", default="main",
                     help="Hugging Face branch, tag or commit to predict from (default: main)")
+    ap.add_argument("--cold-phase", choices=("base", "history", "both"), default="both")
+    ap.add_argument("--cold-variant", choices=REMOVED_FIELDS, action="append", default=[])
+    ap.add_argument("--cold-full-hf-folder", help="override the HF checkpoint folder for the full model")
+    ap.add_argument("--cold-run-root", help="local recommendation_runs root for cold-start prediction")
+    ap.add_argument("--cold-reuse-dir", action="append", default=[], help="read-only prior cold-start output root")
+    ap.add_argument("--cold-dev-impressions", type=int, default=0, help="0 uses the full dev split")
+    ap.add_argument("--cold-history-impressions", type=int, default=20_000,
+                    help="size of the fixed E4 sample; 0 uses all eligible impressions")
+    ap.add_argument("--cold-history-min-length", type=int, default=0)
+    ap.add_argument("--cold-history-caps", type=int, nargs="+", choices=(0, 1, 5, 10, 20, 50, 100),
+                    help="run selected E4 caps; default runs all")
     ap.add_argument("--allow-partial", action="store_true")
     ap.add_argument("--allow-cpu", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -782,15 +834,27 @@ def main():
             read_input_limits(args.input_limits)
         except (OSError, ValueError) as exc:
             ap.error(f"--input-limits: {exc}")
-    if args.hf_folder is not None and args.mode not in (*SUBMIT_MODES, "push-model"):
-        ap.error("--hf-folder is only supported with --mode submit, ensemble-submit or push-model")
-    if args.mode in SUBMIT_MODES and args.hf_folder is not None:
+    if args.hf_folder is not None and args.mode not in (*SUBMIT_MODES, "push-model", COLD_PREDICT_MODE):
+        ap.error("--hf-folder is only supported with --mode submit, ensemble-submit, push-model or cold-start-predict")
+    if args.mode in (*SUBMIT_MODES, COLD_PREDICT_MODE) and args.hf_folder is not None:
         if not args.hf_folder.strip():
             ap.error("--hf-folder cannot be empty")
         if args.run_dir:
             ap.error("choose either --hf-folder or --run-dir for --mode {}".format(args.mode))
-    if args.hf_revision != "main" and not (args.mode in SUBMIT_MODES and args.hf_folder):
-        ap.error("--hf-revision requires --mode submit or ensemble-submit with --hf-folder")
+    if args.hf_revision != "main" and not (args.mode in (*SUBMIT_MODES, COLD_PREDICT_MODE) and args.hf_folder):
+        ap.error("--hf-revision requires an inference mode with --hf-folder")
+    if args.mode == COLD_PREDICT_MODE:
+        if args.run_dir or (args.hf_folder and args.cold_run_root):
+            ap.error("use either --hf-folder or --cold-run-root for cold-start prediction")
+        if args.cold_full_hf_folder and not args.hf_folder:
+            ap.error("--cold-full-hf-folder requires --hf-folder")
+        if args.predict_max_candidates is not None:
+            ap.error("use --cold-dev-impressions to sample complete impressions")
+        if min(args.cold_dev_impressions, args.cold_history_impressions, args.cold_history_min_length, args.seed) < 0:
+            ap.error("cold-start selection sizes and seed must be nonnegative")
+        if args.cold_phase == "history" and set(args.cold_variant) - set(COLD_HISTORY_MODELS):
+            ap.error("--cold-phase history only supports E4 models")
+        args.cold_variant = list(dict.fromkeys(args.cold_variant))
     if args.predict_batch_size < 1:
         ap.error("--predict-batch-size must be positive")
     if args.predict_replicas < 1:
